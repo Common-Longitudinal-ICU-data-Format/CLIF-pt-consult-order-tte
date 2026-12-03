@@ -7,6 +7,7 @@
 #    5. R       05_ccw.R
 #
 #  Usage:  bash run_just_r.sh
+#     or:  sbatch [options] run_just_r.sh   (from the repo root)
 # ════════════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -15,7 +16,13 @@ GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
 BOLD="\033[1m"; RESET="\033[0m"
 
 # ── paths ────────────────────────────────────────────────────────────────────
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Under sbatch, Slurm runs a copy of this script from its spool folder, so use
+# the folder the job was submitted from (submit from the repo root).
+PROJECT_ROOT="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+if [[ ! -d "${PROJECT_ROOT}/code" ]]; then
+  echo "No code/ folder in ${PROJECT_ROOT}. Submit the job from the repo root." >&2
+  exit 1
+fi
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 LOG_DIR="${PROJECT_ROOT}"
 LOG_FILE="${LOG_DIR}/pipeline_${TIMESTAMP}.log"
