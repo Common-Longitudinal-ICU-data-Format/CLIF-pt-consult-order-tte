@@ -29,6 +29,8 @@
 #   - Input data is cleaned and flagged for complete cases in 4_table_one.R.
 #   - Fine-Gray models were built in a few different ways using the survival
 #     package and the timereg package.
+#   - Files for pooling across sites (aggregated only, no patient-level data)
+#     are written to output/final/pooling/. See the README.
 # =============================================================================
 
 # ---- Packages ----------------------------------------------------------------
@@ -69,6 +71,18 @@ icu_los_horizon <- 30
 #Site name for the summary outputs
 config    <- fromJSON(file.path(work_dir, "config", "config.json"))
 site_name <- config$site_name
+
+#Aggregated files to share for pooling across sites
+pooling_folder <- file.path(output_folder, "final", "pooling")
+dir.create(pooling_folder, recursive = TRUE, showWarnings = FALSE)
+
+#Write a CSV to output/final/ and output/final/pooling/
+write_final_and_pooling <- function(df, file_name) {
+  for (folder in c(file.path(output_folder, "final"), pooling_folder)) {
+    write.csv(df, file.path(folder, file_name), row.names = FALSE)
+  }
+}
+run_info_analyses <- list() #Filled by run_pipeline(), written to run_info.json
 
 #Shared variable lists (base_vars, tv_vars, tv_vars_worst, out_vars, dc_levels...)
 source(file.path(work_dir, "code", "ccw_variables.R"))
@@ -388,19 +402,23 @@ analyze_ipcw <- function(block_all, tv_e, tv_n, label_in) {
     w <- if (wt == "original") d$IPCW else d$IPCW_trim
     f <- w[is.finite(w)]
     q <- quantile(f, c(0, .25, .5, .75, 1), na.rm = TRUE)
-    data.frame(label = label_in, stratum = s, weights = wt, n_rows = length(w),
+    data.frame(site = site_name, label = label_in, stratum = s, weights = wt,
+               n_rows = length(w),
                n_encounter_blocks = length(unique(d$encounter_block)),
                n_eb_clone = length(unique(d$eb_clone)),
                n_missing = sum(is.na(w)),
                n_infinite = sum(!is.finite(w) & !is.na(w)),
                n_zero = sum(w == 0, na.rm = TRUE),
                min = q[[1]], q25 = q[[2]], median = q[[3]], mean = mean(f),
-               q75 = q[[4]], max = q[[5]], total = sum(f), row.names = NULL)
+               q75 = q[[4]], max = q[[5]], total = sum(f),
+               #Effective sample size (Kish): how many unweighted rows the
+               #weighted sample is worth. Much lower than n_rows = extreme weights.
+               effective_sample_size = sum(f)^2 / sum(f^2),
+               row.names = NULL)
   }, .g$stratum, .g$weights))
-  write.csv(ipcw_summary,
-            file.path(output_folder, "final",
-                      make_filename("ipcw_weight_summary", label_in, ext = "csv")),
-            row.names = FALSE)
+  write_final_and_pooling(ipcw_summary,
+                          make_filename("ipcw_weight_summary", label_in, ext = "csv"))
+  balance_rows <- list()
   
   #Trajectory over time data
   ipcw_long <- bind_rows(
@@ -455,7 +473,16 @@ analyze_ipcw <- function(block_all, tv_e, tv_n, label_in) {
                                   trim_text, ")"))
     print(p)
     save_graph("balance_plot", p, width = 8, height = 6)
+    
+    #Balance numbers behind the plot (standardized mean differences, E vs N)
+    b <- bal_ccw$Balance
+    balance_rows[[trim_text]] <- data.frame(
+      site = site_name, label = label_in, weights = trim_text,
+      covariate = rownames(b), type = b$Type,
+      smd_unweighted = b$Diff.Un, smd_weighted = b$Diff.Adj, row.names = NULL)
   }
+  write_final_and_pooling(bind_rows(balance_rows),
+                          make_filename("balance", label_in, ext = "csv"))
 }
 # =============================================================================
 # 6.  OUTCOME MODELS
@@ -1219,6 +1246,134 @@ save_boots_excel <- function(boot_df, label_in, n_blocks) {
   message("Saved bootstrap summary to: ", output_path)
 }
 
+# ---- Files for pooling across sites ------------------------------------------
+#Every estimate in long format: site, label, model_type, weights, estimate.
+#Ratios (RR and sHR) also get their log and the bootstrap SD of the log,
+#which is the scale a meta-analysis needs (ratios are skewed, so the SD of the
+#ratio itself cannot be converted afterwards).
+estimate_scale <- function(estimate) {
+  case_when(grepl("_RR$|_sHR_", estimate) ~ "ratio",
+            grepl("_diff$", estimate)      ~ "difference",
+            TRUE                           ~ "level")
+}
+
+boot_long <- function(boot_df, label_in) {
+  value_cols <- setdiff(names(boot_df), c("iteration", "type", "trim"))
+  value_cols <- value_cols[vapply(boot_df[value_cols], is.numeric, logical(1))]
+  boot_df %>%
+    select(iteration, model_type = type, weights = trim, all_of(value_cols)) %>%
+    pivot_longer(all_of(value_cols), names_to = "estimate", values_to = "value") %>%
+    filter(!is.na(value)) %>%
+    mutate(site = site_name, label = label_in, .before = 1)
+}
+
+#boot_df: point estimate rows (iteration 0) and bootstrap rows (iteration >= 1)
+save_pooling_estimates <- function(boot_df, label_in, n_blocks, n_failed) {
+  long <- boot_long(boot_df, label_in)
+  
+  #All bootstrap replicates, so any statistic can be computed later without
+  #rerunning the site. Parquet because it is about 300,000 rows.
+  write_parquet(long, file.path(pooling_folder,
+                                make_filename("bootstrap_replicates", label_in,
+                                              ext = "parquet")))
+  
+  log_or_na <- function(x) ifelse(x > 0, log(pmax(x, .Machine$double.xmin)), NA_real_)
+  est <- long %>%
+    mutate(scale = estimate_scale(estimate),
+           log_value = if_else(scale == "ratio", log_or_na(value), NA_real_)) %>%
+    group_by(site, label, model_type, weights, estimate, scale) %>%
+    summarise(
+      point_estimate     = if (any(iteration == 0)) value[iteration == 0][1] else NA_real_,
+      log_point_estimate = if (any(iteration == 0)) log_value[iteration == 0][1] else NA_real_,
+      boot_mean          = mean(value[iteration > 0]),
+      boot_median        = median(value[iteration > 0]),
+      boot_sd            = sd(value[iteration > 0]),
+      boot_sd_log        = if (first(scale) == "ratio") sd(log_value[iteration > 0], na.rm = TRUE) else NA_real_,
+      boot_p2_5          = quantile(value[iteration > 0], 0.025, names = FALSE),
+      boot_p97_5         = quantile(value[iteration > 0], 0.975, names = FALSE),
+      n_boot             = sum(iteration > 0),
+      .groups = "drop") %>%
+    mutate(n_boot_failed = n_failed, n_encounter_blocks = n_blocks) %>%
+    arrange(model_type, weights, estimate)
+  write.csv(est, file.path(pooling_folder,
+                           make_filename("estimates", label_in, ext = "csv")),
+            row.names = FALSE)
+}
+
+#Events and follow-up per clone, unweighted and weighted (original / trimmed).
+#prime_df has one row per uncensored clone (censored clones have weight 0 and
+#are dropped), so the unweighted n_clones is below the number of encounter
+#blocks, while the weighted n_clones is close to it.
+save_event_counts <- function(prime_df, label_in) {
+  wsum <- function(x, w) sum(w * x, na.rm = TRUE)
+  rows <- list()
+  for (cl in c("E", "N")) {
+    d <- prime_df[prime_df$clone == cl, , drop = FALSE]
+    for (wt in c("none", "original", "trimmed")) {
+      w <- switch(wt, none = rep(1, nrow(d)), original = d$IPCW, trimmed = d$IPCW_trim)
+      m <- c(
+        n_clones                  = wsum(1, w),
+        dead_hosp                 = wsum(d$is_dead_hosp, w),
+        dead_30                   = wsum(d$is_dead_30, w),
+        dead_365                  = wsum(d$is_dead_365, w),
+        dead_icu                  = wsum(d$is_dead_icu, w),
+        #Hospital Fine-Gray outcome within dc_horizon days
+        hosp_fg_dead              = wsum(d$dc_fg_cause == 1, w),
+        hosp_fg_discharged_alive  = wsum(d$dc_fg_cause == 2, w),
+        hosp_fg_censored          = wsum(d$dc_fg_cause == 0, w),
+        hosp_fg_person_days       = wsum(d$dc_fg_time, w),
+        #ICU Fine-Gray outcome within icu_los_horizon days
+        icu_fg_discharged_alive   = wsum(d$icu_fg_cause == 1, w),
+        icu_fg_dead               = wsum(d$icu_fg_cause == 2, w),
+        icu_fg_censored           = wsum(d$icu_fg_cause == 0, w),
+        icu_fg_person_days        = wsum(d$icu_fg_time, w),
+        vent_free_days_total      = wsum(d$vent_free_days, w),
+        icu_los_days_total        = wsum(d$icu_los_days, w),
+        setNames(vapply(dc_levels, function(l) wsum(d$discharge_category == l, w), numeric(1)),
+                 paste0("discharge_", dc_keys)))
+      rows[[paste(cl, wt)]] <- data.frame(site = site_name, label = label_in, clone = cl,
+                                          weights = wt, measure = names(m),
+                                          value = unname(m), row.names = NULL)
+    }
+  }
+  write.csv(bind_rows(rows), file.path(pooling_folder,
+                                       make_filename("event_counts", label_in, ext = "csv")),
+            row.names = FALSE)
+}
+
+#Run settings and versions, so it is clear every site ran the same analysis.
+save_run_info <- function() {
+  git_commit <- tryCatch(
+    suppressWarnings(system2("git", c("-C", shQuote(work_dir), "rev-parse", "HEAD"),
+                             stdout = TRUE, stderr = FALSE))[1],
+    error = function(e) NA_character_)
+  if (length(git_commit) == 0 || !grepl("^[0-9a-f]{40}$", git_commit)) git_commit <- NA_character_
+  pkgs <- c("survival", "timereg", "nnet", "pscl", "cobalt", "dplyr", "tidyr",
+            "data.table", "arrow")
+  info <- list(
+    site_name         = site_name,
+    run_finished      = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+    git_commit        = git_commit,
+    resample_N        = resample_N,
+    boot_seed         = boot_seed,
+    n_cores           = n_cores,
+    dc_horizon        = dc_horizon,
+    icu_los_horizon   = icu_los_horizon,
+    use_recent_start_logic = use_recent_start_logic,
+    use_stabilized_weights = use_stabilized_weights,
+    time_bin_size     = config$time_bin_size,
+    time_end          = config$time_end,
+    base_vars         = base_vars,
+    tv_vars           = tv_vars,
+    tv_vars_worst     = tv_vars_worst,
+    analyses          = run_info_analyses,
+    r_version         = R.version.string,
+    packages          = as.list(vapply(pkgs, function(p) as.character(packageVersion(p)),
+                                       character(1))))
+  write_json(info, file.path(pooling_folder, "run_info.json"),
+             auto_unbox = TRUE, pretty = TRUE, null = "null", na = "null")
+}
+
 # =============================================================================
 # 11.  BOOTSTRAPPED SURVIVAL CURVE
 # =============================================================================
@@ -1304,7 +1459,17 @@ run_pipeline <- function(pipe_in_df, label_in) {
   
   print(paste0(label_in,": Bootstrap failures = ",boots_results$regression_failure_count))
   n_blocks <- length(unique(prime_df$encounter_block)) #Encounter blocks, not clones
-  save_boots_excel(bind_rows(prime_rows, boots_results$outcome_df), label_in, n_blocks)
+  all_rows <- bind_rows(prime_rows, boots_results$outcome_df)
+  save_boots_excel(all_rows, label_in, n_blocks)
+  
+  #Files for pooling across sites
+  save_pooling_estimates(all_rows, label_in, n_blocks,
+                         boots_results$regression_failure_count)
+  save_event_counts(prime_df, label_in)
+  run_info_analyses[[label_in]] <<- list(
+    n_encounter_blocks   = n_blocks,
+    n_bootstrap_ok       = resample_N - boots_results$regression_failure_count,
+    n_bootstrap_failures = boots_results$regression_failure_count)
   
   #Plot every curve (FG predicted and AJ weighted) with its bootstrapped CI,
   #and save the plotted numbers (point estimate + bootstrap summary per time
@@ -1328,10 +1493,8 @@ run_pipeline <- function(pipe_in_df, label_in) {
                .before = 1)
     }
   }
-  write.csv(bind_rows(curve_data),
-            file.path(output_folder, "final",
-                      make_filename("curve_data", label_in, ext = "csv")),
-            row.names = FALSE)
+  write_final_and_pooling(bind_rows(curve_data),
+                          make_filename("curve_data", label_in, ext = "csv"))
   
   print(paste0(label_in,": DONE"))
 }
@@ -1369,6 +1532,8 @@ if (run_sensitivity) {
   print_kept(bin_first, "Complete cases, first admission only")
   run_pipeline(bin_first, "first_admission")
 }
+
+save_run_info()
 
 # =============================================================================
 # END

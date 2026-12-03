@@ -6,6 +6,8 @@
 ## CIF graph and PT per time bin graph
 ## Data cleaning and complete-case flags for 5_ccw_survival.R
 ## Complete vs incomplete case table, time bin table, complete-case Table 1
+## Every table is also written to output/final/pooling/ (see README) with a
+## site column, ready to combine with the other sites.
 ## =============================================================================
 
 # ---- Packages ----------------------------------------------------------------
@@ -14,6 +16,7 @@ library(arrow)
 library(dplyr)
 library(comorbidity)
 library(smd)
+library(jsonlite)
 
 # ---- Paths -------------------------------------------------------------------
 work_dir      <- dirname(dirname(this.path()))
@@ -27,6 +30,20 @@ if (!interactive()) pdf(NULL) #Remove automatic plots
 
 #Shared variable lists (base_vars, tv_vars, tv_vars_worst, out_vars, fac_vars...)
 source(file.path(work_dir, "code", "ccw_variables.R"))
+
+#Site name for the pooled outputs
+site_name      <- fromJSON(file.path(work_dir, "config", "config.json"))$site_name
+pooling_folder <- file.path(output_folder, "final", "pooling")
+dir.create(pooling_folder, recursive = TRUE, showWarnings = FALSE)
+
+#Write a summary table to output/final/ and output/final/pooling/, with the
+#site name as the first column.
+write_table <- function(df, file_name) {
+  df <- cbind(site = site_name, df)
+  for (folder in c(file.path(output_folder, "final"), pooling_folder)) {
+    write.csv(df, file.path(folder, file_name), row.names = FALSE)
+  }
+}
 
 #----- LOGGING -----------------------------------------------------------------
 sink_log <- file(file.path(output_folder,"logs", "04_table_one_log.txt"), open="wt")
@@ -200,6 +217,7 @@ safe_smd <- function(x, g) {
 ## One row per numeric / logical variable and one row per level of a
 ## categorical variable. For every stratum (prefix) the columns are:
 ##   <stratum>_n       non-missing values
+##   <stratum>_count   rows equal to 1 (categorical levels and binaries only)
 ##   <stratum>_mean    mean (the proportion for logical and categorical levels)
 ##   <stratum>_sd      standard deviation (of the 0/1 indicator for proportions)
 ##   <stratum>_missing missing values
@@ -244,6 +262,8 @@ make_summary_table <- function(df, vars, group, groups, labels = NULL, block_id 
     for (s in names(in_stratum)) {
       m <- in_stratum[[s]]
       out[[paste0(s, "_n")]]    <- vapply(vals, function(y) sum(!is.na(y[m])), numeric(1))
+      out[[paste0(s, "_count")]] <- if (type == "continuous") NA_real_ else
+        vapply(vals, function(y) sum(y[m] == 1, na.rm = TRUE), numeric(1))
       out[[paste0(s, "_mean")]] <- vapply(vals, function(y) if (any(!is.na(y[m]))) mean(y[m], na.rm = TRUE) else NA_real_, numeric(1))
       out[[paste0(s, "_sd")]]   <- vapply(vals, function(y) if (sum(!is.na(y[m])) > 1) sd(y[m], na.rm = TRUE) else NA_real_, numeric(1))
       out[[paste0(s, "_missing")]] <- if (is.null(block_id)) {
@@ -282,8 +302,7 @@ make_table1 <- function(df) {
 
 ## ---- Build table1.csv --------------------------------------------------------
 early_col <- "pt_post48_IMV"
-write.csv(make_table1(block_df_final),
-          file.path(output_folder, "final", "table1.csv"), row.names = FALSE)
+write_table(make_table1(block_df_final), "table1.csv")
 
 ## ------------------------------------------------------------------
 ## 8. CIF Graph
@@ -435,8 +454,7 @@ cc_table <- bind_rows(
                      block_id = stats_df$encounter_block) %>%
     mutate(unit = "time_bin")
 )
-write.csv(cc_table, file.path(output_folder, "final", "table_complete_vs_incomplete.csv"),
-          row.names = FALSE)
+write_table(cc_table, "table_complete_vs_incomplete.csv")
 
 ## ------------------------------------------------------------------
 ## 14. Time-Varying Covariates per Time Bin
@@ -458,16 +476,15 @@ time_bin_table <- bind_rows(lapply(tv_all, function(v) {
 })) %>%
   arrange(variable, bin_start) %>%
   relocate(variable)
-write.csv(time_bin_table, file.path(output_folder, "final", "table_time_bins.csv"),
-          row.names = FALSE)
+write_table(time_bin_table, "table_time_bins.csv")
 
 ## ------------------------------------------------------------------
 ## 15. Table 1 of Complete Cases Only
 ## ------------------------------------------------------------------
 
 cc_blocks <- unique(stats_df$encounter_block[stats_df$complete_case])
-write.csv(make_table1(block_df_final[block_df_final$encounter_block %in% cc_blocks, ]),
-          file.path(output_folder, "final", "table1_complete_cases.csv"), row.names = FALSE)
+write_table(make_table1(block_df_final[block_df_final$encounter_block %in% cc_blocks, ]),
+            "table1_complete_cases.csv")
 
 ## ------------------------------------------------------------------
 ## END
