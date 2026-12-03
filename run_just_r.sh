@@ -16,9 +16,13 @@ GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
 BOLD="\033[1m"; RESET="\033[0m"
 
 # ── paths ────────────────────────────────────────────────────────────────────
-# Under sbatch, Slurm runs a copy of this script from its spool folder, so use
-# the folder the job was submitted from (submit from the repo root).
-PROJECT_ROOT="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# The folder this script is in. When it is submitted directly with sbatch,
+# Slurm runs a copy from its spool folder, so fall back to the folder the job
+# was submitted from (submit from the repo root).
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! -d "${PROJECT_ROOT}/code" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+  PROJECT_ROOT="${SLURM_SUBMIT_DIR}"
+fi
 if [[ ! -d "${PROJECT_ROOT}/code" ]]; then
   echo "No code/ folder in ${PROJECT_ROOT}. Submit the job from the repo root." >&2
   exit 1
