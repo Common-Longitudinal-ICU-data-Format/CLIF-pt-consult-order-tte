@@ -100,12 +100,11 @@ sites can be stacked into one table. `<label>` is `ALL`, `worst_values` or
 | `<label>_balance.csv` | Covariate SMDs before and after weighting |
 | `run_info.json` | Site, run date, git commit, bootstrap settings, covariates, N per analysis, R and package versions |
 
-Check your data use agreement for small-cell rules before sharing; the files
-are not suppressed automatically.
-
 ## Authors
 
 *Giulio C. Rottaro Castejon*
+
+*Qilei Sheng*
 
 *Jinping Liang*
 
