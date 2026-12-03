@@ -55,9 +55,27 @@ sessionInfo()
 #----- Options -----------------------------------------------------------------
 #resample_N <- 5 #Effective bootstrapping resamples. (FOR TESTING)
 resample_N <- 500 #Effective bootstrapping resamples.
-#Cores for bootstrapping. Scales with the sbatch request (--cpus-per-task);
-#1 when not run through Slurm. Forking is not available on Windows, so keep 1 there.
-n_cores <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", "1"))
+#Cores for bootstrapping, chosen in this order:
+#  1. CCW_CORES, if set (e.g. CCW_CORES=8), to cap the cores on a shared server
+#  2. SLURM_CPUS_PER_TASK, i.e. the sbatch request (--cpus-per-task)
+#  3. Otherwise all cores of the machine minus one
+#Never more than resample_N. Always 1 on Windows, where forking is not available.
+choose_cores <- function() {
+  if (.Platform$OS.type == "windows") return(list(n = 1L, source = "Windows (forking not available)"))
+  for (var in c("CCW_CORES", "SLURM_CPUS_PER_TASK")) {
+    val <- Sys.getenv(var, "")
+    if (val == "") next
+    n <- suppressWarnings(as.integer(val))
+    if (!is.na(n) && n >= 1) return(list(n = n, source = var))
+    warning(var, " = '", val, "' is not a positive whole number and is ignored.")
+  }
+  detected <- parallel::detectCores()
+  n <- if (is.na(detected)) 1L else max(1L, detected - 1L)
+  list(n = n, source = paste0("detectCores() - 1 (", detected, " detected)"))
+}
+cores_choice <- choose_cores()
+n_cores <- min(cores_choice$n, resample_N)
+print(paste0("Bootstrap cores: ", n_cores, " (from ", cores_choice$source, ")"))
 boot_seed <- 2026 #Makes the bootstrap reproducible.
 set.seed(boot_seed)
 run_sensitivity <- TRUE

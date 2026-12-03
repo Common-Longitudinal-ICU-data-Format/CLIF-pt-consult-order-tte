@@ -55,16 +55,23 @@ Run it with `bash` (not `source`): the script uses `set -euo pipefail`, so if yo
 These scripts install the required Python and R dependencies.
 
 #### Bootstrap cores
-The bootstrap in step 5 runs on as many cores as Slurm gives the job
-(`SLURM_CPUS_PER_TASK`). Request them in your sbatch script, for example:
-```
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=32G
-```
-Outside Slurm it runs on 1 core. Memory grows with the number of cores, since
-each core runs its own copy of R. Check a finished job with `seff <jobid>`.
+The bootstrap in step 5 picks the number of cores itself, in this order:
+
+1. `CCW_CORES`, if set, e.g. `CCW_CORES=8 bash run_just_r.sh`. Use it to
+   leave cores free on a shared server.
+2. The cores Slurm gives the job (`SLURM_CPUS_PER_TASK`). Request them in
+   your sbatch script, for example:
+   ```
+   #SBATCH --cpus-per-task=16
+   #SBATCH --mem=32G
+   ```
+3. Otherwise, all cores of the machine minus one.
+
+The step 5 log shows the number used. Memory grows with the number of cores,
+since each core runs its own copy of R: if the run runs out of memory, lower
+`CCW_CORES` or raise `--mem`. Check a finished Slurm job with `seff <jobid>`.
 Running on several cores uses forked processes, which are not available on
-Windows.
+Windows, so there it always uses 1 core.
 
 ### Pipeline steps
 
