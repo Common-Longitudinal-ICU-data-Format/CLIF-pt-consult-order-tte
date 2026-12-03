@@ -75,7 +75,10 @@ else
   fi
 
   log "========== STARTING STEP 5: CCW =========="
-  if Rscript code/5_ccw_survival.R; then
+  # The bootstrap runs on SLURM_CPUS_PER_TASK cores (set with sbatch --cpus-per-task).
+  # One math-library thread per R worker so the workers don't compete for cores.
+  log "Bootstrap cores: ${SLURM_CPUS_PER_TASK:-1}"
+  if OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 Rscript code/5_ccw_survival.R; then
     log "Step 5: CCW Survival ran successfully"
   else
     log "${RED}Step 5: CCW FAILED${RESET}"

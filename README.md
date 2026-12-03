@@ -54,6 +54,18 @@ Run it with `bash` (not `source`): the script uses `set -euo pipefail`, so if yo
 `source` it, any failing step will exit your interactive shell/terminal.
 These scripts install the required Python and R dependencies.
 
+#### Bootstrap cores
+The bootstrap in step 5 runs on as many cores as Slurm gives the job
+(`SLURM_CPUS_PER_TASK`). Request them in your sbatch script, for example:
+```
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=32G
+```
+Outside Slurm it runs on 1 core. Memory grows with the number of cores, since
+each core runs its own copy of R. Check a finished job with `seff <jobid>`.
+Running on several cores uses forked processes, which are not available on
+Windows.
+
 ### Pipeline steps
 
 | Step | Script | Language | Description |
@@ -61,8 +73,10 @@ These scripts install the required Python and R dependencies.
 | 1 | `1_cohort.py` | Python | File organization, Cohort identification, STROBE diagram |
 | 2 | `2_data_gathering.py` | Python | Gathers and aggregates data from multiple CLIF tables, creates "time_bin" and "hourly" data sets. |
 | 3 | `3_calculations.py` | Python | Mobilization analysis, outcomes definitions |
-| 4 | `4_table_one.R` | R | Table 1, Graphs, setup for CCW |
-| 5 | `5_ccw_survival.R` | R | Clone censor weight, outcomes models, bootstrapping |
+| 4 | `4_table_one.R` | R | Table 1, Graphs, data cleaning and complete-case flags for CCW, missingness tables |
+| 5 | `5_ccw_survival.R` | R | Clone censor weight, outcomes models, bootstrapping (multi-core) |
+
+`code/ccw_variables.R` holds the covariate and outcome lists used by steps 4 and 5.
 
 ## Output
 

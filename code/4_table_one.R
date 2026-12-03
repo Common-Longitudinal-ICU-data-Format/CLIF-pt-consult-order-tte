@@ -2,8 +2,10 @@
 ## 4_table_one.R
 ## ------------------------------------------------------------------
 ## Calculate Elixhouser
-## Table 1
+## Table 1 (mean / SD per stratum, so it can be pooled across sites)
 ## CIF graph and PT per time bin graph
+## Data cleaning and complete-case flags for 5_ccw_survival.R
+## Complete vs incomplete case table, time bin table, complete-case Table 1
 ## =============================================================================
 
 # ---- Packages ----------------------------------------------------------------
@@ -22,6 +24,9 @@ block_file_path <- file.path(output_folder, "intermediate",
 diag_file_path <- file.path(output_folder, "intermediate",
                              "diag_codes.parquet")
 if (!interactive()) pdf(NULL) #Remove automatic plots
+
+#Shared variable lists (base_vars, tv_vars, tv_vars_worst, out_vars, fac_vars...)
+source(file.path(work_dir, "code", "ccw_variables.R"))
 
 #----- LOGGING -----------------------------------------------------------------
 sink_log <- file(file.path(output_folder,"logs", "04_table_one_log.txt"), open="wt")
@@ -178,14 +183,6 @@ my_cols <- my_cols[!(my_cols %in% c("patient_id", "admission_index"))] #Remove p
 final_path <- file.path(output_folder, "intermediate", "block_df_final.parquet")
 write_parquet(block_df_final, final_path)
 
-## ---- Outcome flag ------------------------------------------------------------
-early_col <- "pt_post48_IMV"
-block_df_final$early_PT <- ifelse(block_df_final[[early_col]], "early_PT", "no_early_PT")
-
-n_total <- sum(!is.na(block_df_final$encounter_block))
-n_early <- sum(block_df_final[[early_col]], na.rm = TRUE)
-n_not   <- n_total - n_early
-
 ## ---- Safe SMD helper ---------------------------------------------------------
 safe_smd <- function(x, g) {
   ok <- !is.na(x) & !is.na(g)
@@ -199,88 +196,94 @@ safe_smd <- function(x, g) {
   )
 }
 
-fmt_smd <- function(v) if (is.na(v)) "N/A" else sprintf("%.3f", v)
-
-## ---- Build table1.csv ------------------------------------------------------------
-table1_path <- file.path(output_folder, "final", "table1.csv")
-if (file.exists(table1_path)) { file.remove(table1_path) }
-
-con <- file(table1_path, open = "w")
-cat(",,Overall,Early PT, No Early PT, SMD, Missing", file = con)
-
-for (col in my_cols) {
-
-  lab <- column_order[col, "description"]
-  col_vals <- block_df_final[[col]]
-
-  if (col == "encounter_block") {
-
-    cat(sprintf("\nN,,%s,%s,%s,", n_total, n_early, n_not), file = con)
-
-  } else if ((is.character(col_vals) || is.factor(col_vals))) {
+## ---- Summary table helper ----------------------------------------------------
+## One row per numeric / logical variable and one row per level of a
+## categorical variable. For every stratum (prefix) the columns are:
+##   <stratum>_n       non-missing values
+##   <stratum>_mean    mean (the proportion for logical and categorical levels)
+##   <stratum>_sd      standard deviation (of the 0/1 indicator for proportions)
+##   <stratum>_missing missing values
+## plus the SMD between the two groups and the overall missing %. Means, SDs
+## and counts in separate columns can be pooled across sites.
+##
+## df       : data, one row per encounter block (or per time bin, see block_id)
+## vars     : columns to summarize
+## group    : group of each row (e.g. "early_PT" / "no_early_PT"), NA = overall only
+## groups   : the two group values, also used as column prefixes
+## labels   : named vector of descriptions (variable name used when missing)
+## block_id : for time-varying variables (one row per time bin) give the
+##            encounter block of each row. n / mean / sd then use all time bin
+##            rows, but missing counts encounter blocks with at least one
+##            missing time bin, and missing_pct is that / all encounter blocks.
+make_summary_table <- function(df, vars, group, groups, labels = NULL, block_id = NULL) {
+  in_stratum <- c(list(overall = rep(TRUE, nrow(df))),
+                  setNames(lapply(groups, function(k) !is.na(group) & group == k), groups))
+  
+  rows <- lapply(vars, function(v) {
+    x <- df[[v]]
+    if (is.character(x)) x[x == ""] <- NA
     
-    SMD_rslt <- safe_smd(col_vals, block_df_final$early_PT)
-    cat(sprintf("\n%s", lab), file = con)
-    col_chr <- as.character(col_vals)
-    cats <- unique(col_chr[!is.na(col_chr)])
-    tab  <- table(col_chr, block_df_final$early_PT, useNA = "no")
-    for (cc in cats) {
-      if (nzchar(cc)) {
-        cc_all   <- 100 * sum(tab[cc, ]) / sum(!is.na(col_chr))
-        cc_early <- 100 * tab[cc, "early_PT"]    / sum(tab[, "early_PT"])
-        cc_not   <- 100 * tab[cc, "no_early_PT"] / sum(tab[, "no_early_PT"])
-        cat(sprintf("\n,%s,%.1f%%,%.1f%%,%.1f%%", cc, cc_all, cc_early, cc_not), file = con)
+    #Indicator per level for categorical variables, values otherwise
+    if (is.character(x) || is.factor(x)) {
+      lv   <- if (is.factor(x)) levels(x) else sort(unique(x[!is.na(x)]))
+      vals <- lapply(setNames(lv, lv), function(l) as.numeric(x == l))
+      type <- "categorical"
+    } else if (is.logical(x)) {
+      vals <- list("TRUE" = as.numeric(x))
+      type <- "binary"
+    } else {
+      vals <- list(as.numeric(x))
+      type <- "continuous"
+    }
+    
+    out <- data.frame(variable    = v,
+                      description = if (!is.null(labels) && !is.na(labels[v])) labels[[v]] else v,
+                      level       = if (type == "continuous") NA_character_ else names(vals),
+                      type        = type,
+                      stringsAsFactors = FALSE)
+    for (s in names(in_stratum)) {
+      m <- in_stratum[[s]]
+      out[[paste0(s, "_n")]]    <- vapply(vals, function(y) sum(!is.na(y[m])), numeric(1))
+      out[[paste0(s, "_mean")]] <- vapply(vals, function(y) if (any(!is.na(y[m]))) mean(y[m], na.rm = TRUE) else NA_real_, numeric(1))
+      out[[paste0(s, "_sd")]]   <- vapply(vals, function(y) if (sum(!is.na(y[m])) > 1) sd(y[m], na.rm = TRUE) else NA_real_, numeric(1))
+      out[[paste0(s, "_missing")]] <- if (is.null(block_id)) {
+        sum(is.na(x[m]))
+      } else {
+        length(unique(block_id[m & is.na(x)]))
       }
     }
-    cat(sprintf(", %s", fmt_smd(SMD_rslt)), file = con)
-
-  } else if (is.logical(col_vals)) {
-    
-    if (sum(col_vals, na.rm = TRUE) > 0) {
-      sub_df <- block_df_final[!is.na(col_vals), ]
-      flag <- ifelse(sub_df[[col]], "TRUE", "FALSE")
-      tab  <- table(flag, sub_df$early_PT)
-      SMD_rslt <- safe_smd(col_vals, block_df_final$early_PT)
-      cc_all   <- 100 * sum(tab["TRUE", ]) / sum(!is.na(sub_df[[col]]))
-      cc_early <- 100 * tab["TRUE", "early_PT"]    / sum(tab[, "early_PT"])
-      cc_not   <- 100 * tab["TRUE", "no_early_PT"] / sum(tab[, "no_early_PT"])
-      cat(sprintf("\n%s,,%.2f%%,%.2f%%,%.2f%%,%s", lab, cc_all, cc_early, cc_not, fmt_smd(SMD_rslt)), file = con)
-    } else {
-      cat(sprintf("\n%s,,0.00%%,0.00%%,0.00%%,N/A", lab), file = con)
-    }
-
-  } else if (is.numeric(col_vals)) {
-    
-    SMD_rslt <- safe_smd(col_vals, block_df_final$early_PT)
-    cc_all   <- col_vals[!is.na(col_vals)]
-    cc_early <- col_vals[block_df_final[[early_col]]  & !is.na(block_df_final[[early_col]])]
-    cc_early <- cc_early[!is.na(cc_early)]
-    cc_not   <- col_vals[!block_df_final[[early_col]] & !is.na(block_df_final[[early_col]])]
-    cc_not   <- cc_not[!is.na(cc_not)]
-
-    cat(sprintf("\n%s (Med & IQR),,%.2f  (%.2f - %.2f)",
-                lab, median(cc_all), unname(quantile(cc_all, 0.25)), unname(quantile(cc_all, 0.75))),
-        file = con)
-    cat(sprintf(",%.2f  (%.2f - %.2f)",
-                median(cc_early), unname(quantile(cc_early, 0.25)), unname(quantile(cc_early, 0.75))),
-        file = con)
-    cat(sprintf(",%.2f  (%.2f - %.2f)",
-                median(cc_not), unname(quantile(cc_not, 0.25)), unname(quantile(cc_not, 0.75))),
-        file = con)
-    cat(sprintf(",%s", fmt_smd(SMD_rslt)), file = con)
-
-  } else {
-
-    cat(sprintf("\n%s,ERROR,,,,,", lab), file = con)
-
-  }
-
-  ## Missing data column
-  mis_pct <- 100 * sum(is.na(col_vals)) / n_total
-  cat(sprintf(",%.2f%%", mis_pct), file = con)
+    out$smd <- safe_smd(x, group)
+    n_all   <- if (is.null(block_id)) nrow(df) else length(unique(block_id))
+    out$missing_pct <- 100 * out$overall_missing / n_all
+    out
+  })
+  do.call(rbind, rows)
 }
 
-close(con)
+## N per stratum (first row of each table)
+make_n_row <- function(group, groups, unit = "encounter_block") {
+  out <- data.frame(variable = "N", description = paste0("Number of ", unit, "s"),
+                    level = NA_character_, type = "count", stringsAsFactors = FALSE)
+  for (s in c("overall", groups)) {
+    n <- if (s == "overall") length(group) else sum(!is.na(group) & group == s)
+    out[[paste0(s, "_n")]] <- n
+  }
+  out
+}
+
+## Table 1: all columns from column_def.csv, by early PT
+make_table1 <- function(df) {
+  group  <- ifelse(df[[early_col]], "early_PT", "no_early_PT")
+  groups <- c("early_PT", "no_early_PT")
+  labels <- setNames(column_order$description, column_order$name)
+  bind_rows(make_n_row(group, groups),
+            make_summary_table(df, setdiff(my_cols, "encounter_block"), group, groups, labels))
+}
+
+## ---- Build table1.csv --------------------------------------------------------
+early_col <- "pt_post48_IMV"
+write.csv(make_table1(block_df_final),
+          file.path(output_folder, "final", "table1.csv"), row.names = FALSE)
 
 ## ------------------------------------------------------------------
 ## 8. CIF Graph
@@ -342,8 +345,129 @@ message(sprintf("Stats data set contains %d encounter_blocks.",
 message(sprintf("Stats data set contains %d encounter_blocks.",
                  n_distinct(stats_df$encounter_block)))
 
+## ------------------------------------------------------------------
+## 11. Data Cleaning (used by 5_ccw_survival.R)
+## ------------------------------------------------------------------
+
+## ---- Factorise -------------------------------
+stats_df[fac_vars] <- lapply(stats_df[fac_vars], function(x) {
+  x[x == ""] <- NA
+  factor(x)
+})
+
+## ---- Discharge destination (outcome) ---------
+print(table(stats_df$discharge_category, useNA = "ifany"))
+stats_df$discharge_category <- factor(stats_df$discharge_category, levels = dc_levels)
+
+## ---- Binaries --------------------------------
+to_binary <- function(x) {
+  if (is.logical(x)) {
+    as.integer(x)
+  } else if (is.numeric(x)) {
+    x
+  } else {
+    x_chr <- trimws(as.character(x))
+    x_chr[x_chr == ""] <- NA
+    lookup <- c(
+      "1" = 1, "0" = 0,
+      "TRUE" = 1, "FALSE" = 0,
+      "True" = 1, "False" = 0,
+      "true" = 1, "false" = 0,
+      "T" = 1, "F" = 0,
+      "Y" = 1, "N" = 0,
+      "YES" = 1, "NO" = 0,
+      "Yes" = 1, "No" = 0
+    )
+    unname(lookup[x_chr])
+  }
+}
+for (col in binary_vars) {
+  stats_df[[col]] <- to_binary(stats_df[[col]])
+}
+
+## ---- Integers -------------------------------
+stats_df$vent_free_days <- as.integer(stats_df$vent_free_days)
+stats_df$icu_los_days   <- as.integer(stats_df$icu_los_days)
+
+## ------------------------------------------------------------------
+## 12. Complete-Case Flags
+## ------------------------------------------------------------------
+## An encounter block is a complete case when no time bin is missing any of
+## the covariates used in the CCW weighting models. The worst values
+## sensitivity analysis uses different time-varying covariates, so it has its
+## own flag.
+
+complete_block_flag <- function(vars) {
+  bad_blocks <- unique(stats_df$encounter_block[!complete.cases(stats_df[, vars, drop = FALSE])])
+  !(stats_df$encounter_block %in% bad_blocks)
+}
+stats_df$complete_case       <- complete_block_flag(c(base_vars, tv_vars))
+stats_df$complete_case_worst <- complete_block_flag(c(base_vars, tv_vars_worst))
+
+message(sprintf("Complete cases: %d of %d encounter blocks (worst values: %d).",
+                n_distinct(stats_df$encounter_block[stats_df$complete_case]),
+                n_distinct(stats_df$encounter_block),
+                n_distinct(stats_df$encounter_block[stats_df$complete_case_worst])))
+
 stats_out_path <- file.path(output_folder, "intermediate", "block_and_time_bins_for_stats.parquet")
 write_parquet(stats_df, stats_out_path)
+
+## ------------------------------------------------------------------
+## 13. Complete vs Incomplete Case Table
+## ------------------------------------------------------------------
+## Fixed covariates and outcomes are summarized per encounter block. The
+## time-varying covariates are summarized over all time bin rows, and their
+## missingness is the share of encounter blocks with at least one missing bin.
+
+cc_labels <- setNames(column_order$description, column_order$name)
+cc_groups <- c("complete", "incomplete")
+tv_all    <- unique(c(tv_vars, tv_vars_worst))
+
+block_level <- stats_df[!duplicated(stats_df$encounter_block), ]
+block_group <- ifelse(block_level$complete_case, "complete", "incomplete")
+bin_group   <- ifelse(stats_df$complete_case, "complete", "incomplete")
+
+cc_table <- bind_rows(
+  make_n_row(block_group, cc_groups),
+  make_summary_table(block_level, c(base_vars, out_vars), block_group, cc_groups, cc_labels) %>%
+    mutate(unit = "encounter_block"),
+  make_summary_table(stats_df, tv_all, bin_group, cc_groups, cc_labels,
+                     block_id = stats_df$encounter_block) %>%
+    mutate(unit = "time_bin")
+)
+write.csv(cc_table, file.path(output_folder, "final", "table_complete_vs_incomplete.csv"),
+          row.names = FALSE)
+
+## ------------------------------------------------------------------
+## 14. Time-Varying Covariates per Time Bin
+## ------------------------------------------------------------------
+## All encounter blocks. n_blocks is the number of encounter blocks with that
+## time bin (bins after death are removed in 3_calculations).
+
+time_bin_table <- bind_rows(lapply(tv_all, function(v) {
+  stats_df %>%
+    group_by(time_bin, bin_start) %>%
+    summarise(variable    = v,
+              n_blocks    = n_distinct(encounter_block),
+              n           = sum(!is.na(.data[[v]])),
+              mean        = if (any(!is.na(.data[[v]]))) mean(.data[[v]], na.rm = TRUE) else NA_real_,
+              sd          = sd(.data[[v]], na.rm = TRUE),
+              missing     = sum(is.na(.data[[v]])),
+              missing_pct = 100 * missing / n_blocks,
+              .groups = "drop")
+})) %>%
+  arrange(variable, bin_start) %>%
+  relocate(variable)
+write.csv(time_bin_table, file.path(output_folder, "final", "table_time_bins.csv"),
+          row.names = FALSE)
+
+## ------------------------------------------------------------------
+## 15. Table 1 of Complete Cases Only
+## ------------------------------------------------------------------
+
+cc_blocks <- unique(stats_df$encounter_block[stats_df$complete_case])
+write.csv(make_table1(block_df_final[block_df_final$encounter_block %in% cc_blocks, ]),
+          file.path(output_folder, "final", "table1_complete_cases.csv"), row.names = FALSE)
 
 ## ------------------------------------------------------------------
 ## END

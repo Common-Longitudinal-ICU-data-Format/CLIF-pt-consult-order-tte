@@ -24,7 +24,9 @@
 #       * Discharge destination - Multinomial logistic (baseline covariates only)
 #   - Sensitivity analyses: worst values as the time-varying covariates, and
 #     first admission per patient only.
-#   - Bootstrapping with non-parametric re-sampling with replacement.
+#   - Bootstrapping with non-parametric re-sampling with replacement, run in
+#     parallel on n_cores cores (taken from SLURM_CPUS_PER_TASK).
+#   - Input data is cleaned and flagged for complete cases in 4_table_one.R.
 #   - Fine-Gray models were built in a few different ways using the survival
 #     package and the timereg package.
 # =============================================================================
@@ -33,6 +35,7 @@
 library(tidyverse); library(pscl); library(ggplot2); library(dplyr); library(glue)
 library(openxlsx); library(tibble); library(cobalt); library(this.path); library(data.table)
 library(scales); library(arrow); library(survival); library(timereg); library(nnet)
+library(parallel); library(jsonlite)
 
 # ---- Paths -------------------------------------------------------------------
 work_dir      <- dirname(dirname(this.path()))
@@ -50,6 +53,11 @@ sessionInfo()
 #----- Options -----------------------------------------------------------------
 #resample_N <- 5 #Effective bootstrapping resamples. (FOR TESTING)
 resample_N <- 500 #Effective bootstrapping resamples.
+#Cores for bootstrapping. Scales with the sbatch request (--cpus-per-task);
+#1 when not run through Slurm. Forking is not available on Windows, so keep 1 there.
+n_cores <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", "1"))
+boot_seed <- 2026 #Makes the bootstrap reproducible.
+set.seed(boot_seed)
 run_sensitivity <- TRUE
 input_file_path <- file.path(output_folder, "intermediate",
                              "block_and_time_bins_for_stats.parquet")
@@ -57,6 +65,13 @@ use_recent_start_logic <- FALSE
 use_stabilized_weights <- FALSE
 dc_horizon <- 90 #Time horizon censoring for Fine-Gray model.
 icu_los_horizon <- 30
+
+#Site name for the summary outputs
+config    <- fromJSON(file.path(work_dir, "config", "config.json"))
+site_name <- config$site_name
+
+#Shared variable lists (base_vars, tv_vars, tv_vars_worst, out_vars, dc_levels...)
+source(file.path(work_dir, "code", "ccw_variables.R"))
 
 # ---- Standardized output naming ------------------------------------------
 # All graph and table filenames follow:
@@ -73,74 +88,11 @@ make_filename <- function(name, label_in, trim_status = NULL,
 
 # =============================================================================
 # 1.  LOAD & PREP DATA
+# Factors, binaries, integers and the complete-case flags are created at the
+# end of 4_table_one.R.
 # =============================================================================
 data <- read_parquet(input_file_path)
-
-# ---- Factorise -------------------------------
-fac_vars <- c("sex_category", "race_category", "ethnicity_category",
-              "language_category", "ICU_type")
-data[fac_vars] <- lapply(data[fac_vars], function(x) {
-  x[x == ""] <- NA
-  factor(x)
-})
-
-# ---- Discharge destination (outcome) ---------
-# Clustered in 3_calculations. First level (Home) is the multinomial reference.
-dc_levels <- c("Home", "Rehabilitation", "Hospice/Expired", "Other")
-dc_keys   <- c("home", "rehab", "hospice_expired", "other") #Column names in outcome tables
 print(table(data$discharge_category, useNA = "ifany"))
-data$discharge_category <- factor(data$discharge_category, levels = dc_levels)
-
-# ---- Binaries --------------------------------
-binary_vars <- c("pressor_flag", "paralytics_flag",
-                 "is_dead", "is_dead_hosp", "is_dead_2", "is_dead_30", "is_dead_365",
-                 "pt_order", "pt_now","is_dead_icu","pt_post48_IMV")
-to_binary <- function(x, col_name) {
-  if (is.logical(x)) {
-    out <- as.integer(x)
-  } else if (is.numeric(x)) {
-    out <- x
-  } else {
-    x_chr <- trimws(as.character(x))
-    x_chr[x_chr == ""] <- NA
-    lookup <- c(
-      "1" = 1, "0" = 0,
-      "TRUE" = 1, "FALSE" = 0,
-      "True" = 1, "False" = 0,
-      "true" = 1, "false" = 0,
-      "T" = 1, "F" = 0,
-      "Y" = 1, "N" = 0,
-      "YES" = 1, "NO" = 0,
-      "Yes" = 1, "No" = 0
-    )
-    out <- unname(lookup[x_chr])
-  }
-}
-for (col in binary_vars) {
-  data[[col]] <- to_binary(data[[col]], col)
-}
-
-# ---- Integers -------------------------------
-data$vent_free_days <- as.integer(data$vent_free_days)
-data$icu_los_days   <- as.integer(data$icu_los_days)
-
-# ---- Covariate lists & Ordering ----------------------------------------------
-# Fixed (baseline) covariates — same as before
-base_vars <- c("age", "sex_category", "race_category", "ethnicity_category",
-               "weight_kg", "language_category","elixhauser","ICU_type")
-
-# Time-varying covariates measured at each time_bin
-tv_vars <- c("heart_rate_mean", "map_mean", "fio2_set_mean", "peep_set_mean",
-             "ne_calc_mean", "paralytics_flag")
-
-# Time-varying covariates for the worst values sensitivity analysis
-tv_vars_worst <- c("heart_rate_max", "map_min", "fio2_set_max", "peep_set_max",
-                   "ne_calc_max", "paralytics_flag")
-
-# Outcome Variables
-out_vars <- c("vent_free_days","icu_los_days","is_dead_hosp","is_dead_30",
-              "is_dead_365","imv_to_discharge_days", "icu_los_first_days",
-              "is_dead_icu", "discharge_category")
 
 #All covars, used to determine complete case analysis.
 all_covars <- c(base_vars, tv_vars)
@@ -149,6 +101,7 @@ all_covars <- c(base_vars, tv_vars)
 # Includes the sensitivity analysis variables so they are not dropped.
 all_vars <- unique(c("encounter_block","patient_id","admission_index","time_bin",
                      "bin_start","bin_end","pt_order","pt_now","pt_post48_IMV",
+                     "complete_case","complete_case_worst",
                      base_vars, tv_vars, tv_vars_worst, out_vars))
 
 bin_df <- subset(data, select = all_vars)
@@ -176,27 +129,29 @@ bin_df$icu_fg_cause <-  (1 + bin_df$is_dead_icu) * (1- icu_fg_censor)
 bin_df$icu_fg_time <-  pmin(bin_df$icu_los_first_days, icu_los_horizon)
 
 # =============================================================================
-# 2.  COMPLETE-CASE FILTER
+# 2.  CLONE FRAMES
+# The complete-case filter itself is applied before run_pipeline() (section 13)
+# using the flags made in 4_table_one.R, so the bootstrap resamples complete
+# cases only. This only checks that no incomplete rows got through.
 # =============================================================================
-separate_complete_frames <- function(df,
-                                     vars_needed = all_covars){
+create_clone_frames <- function(df, vars_needed = all_covars){
   
-  # List of encounter blocks with at least one missing variable
-  bad_mask <- !complete.cases(df[, vars_needed, drop = FALSE])
-  bad_blocks <-  unique(df$encounter_block[bad_mask])
-  good_df <- df[!(df$encounter_block %in% bad_blocks), ]
-  good_df <- good_df[order(good_df$encounter_block, good_df$time_bin), ]
+  if (!all(complete.cases(df[, vars_needed, drop = FALSE]))) {
+    stop("Incomplete covariates found. Filter on the complete-case flag ",
+         "from 4_table_one.R before cloning.")
+  }
+  good_df <- df[order(df$encounter_block, df$time_bin), ]
   
   df_N <- good_df
   df_N$clone <- factor("N", levels = c("N", "E"))
   #Keep uncensored row or rows where the censoring event happens.
   df_N <- df_N %>% filter( (PT_censor_N == 0) | (pt_now == 1))
-  
+
   df_E <- good_df
   df_E$clone <- factor("E", levels = c("N", "E"))
   #All censoring occurs on the last time_bin so no need to filter.
   
-  return(list(clones_N = df_N,clones_E = df_E, bad_blocks = bad_blocks))
+  return(list(clones_N = df_N, clones_E = df_E))
   
 }
 # =============================================================================
@@ -221,7 +176,7 @@ fit_interval_weights <- function(clone_df,
                                  stabilize = FALSE) {
   # pt_now_logic = TRUE  → Clone E weighting (use pt_now flag)
   # pt_now_logic = FALSE → Clone N weighting (always 1/p_uncens when uncensored)
-  
+
   #Probability of censoring formula
   rhs_formula <- paste(c(base_vars, tv_vars), collapse = " + ")
   form        <- as.formula(paste(censor_col, "~", rhs_formula))
@@ -365,7 +320,7 @@ fit_interval_weights <- function(clone_df,
 # =============================================================================
 clone_and_weight <- function(bin_data, log_summary = FALSE) {
   #Create clone data frames
-  clone_frames <- separate_complete_frames(bin_data)
+  clone_frames <- create_clone_frames(bin_data)
   
   #Give them weights
   clone_frames$clones_N <- fit_interval_weights(
@@ -397,7 +352,6 @@ clone_and_weight <- function(bin_data, log_summary = FALSE) {
   #Quick weight analytics
   if (log_summary) {
     print(paste("Unique Encounter Blocks: ",length(unique(out_df$encounter_block))))
-    print(paste("Blocks removed for missing data: ",length(clone_frames$bad_blocks)))
     print(paste("Unique Encounter Blocks - Clone: ",length(unique(out_df$eb_clone))))
     print(paste("Missing weights: ",sum(is.na(out_df$IPCW))))
     print(paste("Infinite weights: ",sum(!is.finite(out_df$IPCW))))
@@ -448,7 +402,7 @@ analyze_ipcw <- function(block_all, tv_e, tv_n, label_in) {
                       make_filename("ipcw_weight_summary", label_in, ext = "csv")),
             row.names = FALSE)
   
-  #Trajectory over time plots
+  #Trajectory over time data
   ipcw_long <- bind_rows(
     tv_n %>% mutate(clone = "N"),
     tv_e %>% mutate(clone = "E")
@@ -463,95 +417,60 @@ analyze_ipcw <- function(block_all, tv_e, tv_n, label_in) {
   ipcw_long <- ipcw_long %>%
     mutate(IPCW_trim = pmin(pmax(IPCW, ipcw_cut[[1]]), ipcw_cut[[2]]))
   
-  p_ipcw_time <- ggplot(ipcw_long, aes(x = time_bin_f, y = IPCW, fill = clone)) +
-    geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.8,
-                 position = position_dodge(width = 0.75)) +
-    theme_bw() +
-    labs(title = "Trajectory of Unstabilized IPCW Over Time",
-         x = "Time bin", y = "Unstabilized IPCW", fill = "Clone")
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("weight_trajectory", label_in,
-                                 trim_status = "original")),
-         plot = p_ipcw_time, width = 8, height = 5)
-  
-  p_ipcw_time1 <- ggplot(ipcw_long, aes(x = time_bin_f, y = IPCW_trim, fill = clone)) +
-    geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.8,
-                 position = position_dodge(width = 0.75)) +
-    theme_bw() +
-    labs(title = "Trajectory of Trimmed Unstabilized IPCW Over Time",
-         x = "Time bin", y = "Trimmed Unstabilized IPCW", fill = "Clone")
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("weight_trajectory", label_in,
-                                 trim_status = "trimmed")),
-         plot = p_ipcw_time1, width = 8, height = 5)
-
-  #Final Weights Plot
-  g <- ggplot(block_all, aes(x = IPCW, fill = clone)) +
-    geom_histogram(bins = 60, alpha = 0.5, position = "identity") +
-    theme_bw() +
-    labs(title = "Distribution of final weights by clone",
-         x = "Final weight", y = "Count", fill = "Clone Group")
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("weight_distribution", label_in,
-                                 trim_status = "original")),
-         plot = g, width = 7, height = 5)
-  
-  g1 <- ggplot(block_all, aes(x = IPCW_trim, fill = clone)) +
-    geom_histogram(bins = 60, alpha = 0.5, position = "identity") +
-    theme_bw() +
-    labs(title = "Distribution of trimmed final weights by clone",
-         x = "Final weight", y = "Count", fill = "Clone Group")
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("weight_distribution", label_in,
-                                 trim_status = "trimmed")),
-         plot = g1, width = 7, height = 5)
-  
-  #Covariate balance plot (original)
-  bal_ccw <- bal.tab(x = block_all[, base_vars], treat = block_all$clone,
-                     weights = block_all$IPCW, method = "weighting",
-                     estimand = "ATE", s.d.denom = "pooled", un = TRUE)
-  
-  p_balance <- love.plot(bal_ccw, stats = "mean.diffs", abs = TRUE,
-                         thresholds = c(m = 0.1), var.order = "unadjusted",
-                         stars = "raw", sample.names = c("Unweighted", "Weighted"),
-                         title = "Baseline Covariate Balance Before and After IPCW (original)")
-  print(p_balance)
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("balance_plot", label_in,
-                                 trim_status = "original")),
-         plot = p_balance, width = 8, height = 6)
-  
-  #Covariate balance plot (weighted)
-  bal_ccw <- bal.tab(x = block_all[, base_vars], treat = block_all$clone,
-                     weights = block_all$IPCW_trim, method = "weighting",
-                     estimand = "ATE", s.d.denom = "pooled", un = TRUE)
-  
-  p_balance <- love.plot(bal_ccw, stats = "mean.diffs", abs = TRUE,
-                         thresholds = c(m = 0.1), var.order = "unadjusted",
-                         stars = "raw", sample.names = c("Unweighted", "Weighted"),
-                         title = "Baseline Covariate Balance Before and After IPCW (trimmed)")
-  print(p_balance)
-  ggsave(file.path(output_folder, "final", "graphs",
-                   make_filename("balance_plot", label_in,
-                                 trim_status = "trimmed")),
-         plot = p_balance, width = 8, height = 6)
-
+  #The same three plots for the original and the trimmed weights
+  for (trim_text in c("original", "trimmed")) {
+    wt_col   <- if (trim_text == "trimmed") "IPCW_trim" else "IPCW"
+    trim_lab <- if (trim_text == "trimmed") "Trimmed " else ""
+    save_graph <- function(name, plot, width, height) {
+      ggsave(file.path(output_folder, "final", "graphs",
+                       make_filename(name, label_in, trim_status = trim_text)),
+             plot = plot, width = width, height = height)
+    }
+    
+    #Trajectory over time
+    p <- ggplot(ipcw_long, aes(x = time_bin_f, y = .data[[wt_col]], fill = clone)) +
+      geom_boxplot(outlier.alpha = 0.25, outlier.size = 0.8,
+                   position = position_dodge(width = 0.75)) +
+      theme_bw() +
+      labs(title = paste0("Trajectory of ", trim_lab, "Unstabilized IPCW Over Time"),
+           x = "Time bin", y = paste0(trim_lab, "Unstabilized IPCW"), fill = "Clone")
+    save_graph("weight_trajectory", p, width = 8, height = 5)
+    
+    #Final weights distribution
+    p <- ggplot(block_all, aes(x = .data[[wt_col]], fill = clone)) +
+      geom_histogram(bins = 60, alpha = 0.5, position = "identity") +
+      theme_bw() +
+      labs(title = paste0("Distribution of ", tolower(trim_lab), "final weights by clone"),
+           x = "Final weight", y = "Count", fill = "Clone Group")
+    save_graph("weight_distribution", p, width = 7, height = 5)
+    
+    #Covariate balance
+    bal_ccw <- bal.tab(x = block_all[, base_vars], treat = block_all$clone,
+                       weights = block_all[[wt_col]], method = "weighting",
+                       estimand = "ATE", s.d.denom = "pooled", un = TRUE)
+    p <- love.plot(bal_ccw, stats = "mean.diffs", abs = TRUE,
+                   thresholds = c(m = 0.1), var.order = "unadjusted",
+                   stars = "raw", sample.names = c("Unweighted", "Weighted"),
+                   title = paste0("Baseline Covariate Balance Before and After IPCW (",
+                                  trim_text, ")"))
+    print(p)
+    save_graph("balance_plot", p, width = 8, height = 6)
+  }
 }
 # =============================================================================
 # 6.  OUTCOME MODELS
 # =============================================================================
 
-#Function to calculate treatment effect with model + data
+#Function to calculate treatment effect with model + data.
+#Returns c(E = , N = ): weighted mean prediction with everyone set to each clone.
 standardized_contrast <- function(fit, data, clone_var = "clone") {
   dE <- data; dN <- data
   dE[[clone_var]] <- factor("E", levels = levels(data[[clone_var]]))
   dN[[clone_var]] <- factor("N", levels = levels(data[[clone_var]]))
   pred_E <- predict(fit, newdata = dE, type = "response")
   pred_N <- predict(fit, newdata = dN, type = "response")
-  pred <- tibble(mean_pred_E    = weighted.mean(pred_E, w = data$IPCW, na.rm = TRUE),
-                 mean_pred_N    = weighted.mean(pred_N, w = data$IPCW, na.rm = TRUE))
-  
-  return(pred)
+  c(E = weighted.mean(pred_E, w = data$IPCW, na.rm = TRUE),
+    N = weighted.mean(pred_N, w = data$IPCW, na.rm = TRUE))
 }
 
 #Function to calculate treatment effect with multinomial model + data.
@@ -599,21 +518,20 @@ standardized_contrast_multinom <- function(fit, data, clone_var = "clone") {
 #The IPCW is passed to finegray() as the case weight: finegray returns
 #fgwt = censoring weight * case weight, so coxph(weights = fgwt) carries both.
 #(G(t) itself is estimated unweighted by finegray.)
-
 fg_expand <- function(data, time_var, cause_var, rhs, weight_var = "IPCW") {
   df <- as.data.frame(data)
-  
+
   #finegray() requires a factor whose FIRST level is censoring.
   df$fg_event   <- factor(df[[cause_var]], levels = c(0, 1, 2),
                           labels = c("censored", "cause1", "cause2"))
   df$fg_time    <- df[[time_var]]
   df$fg_case_wt <- df[[weight_var]]
-  
+
   #Right hand side variables are only carried through to the expanded data
   #(only a strata() term would change the censoring model), so keep the model
   #covariates plus the subject id used for the robust variance.
   keep <- unique(c(all.vars(as.formula(paste("~", rhs))), "eb_clone"))
-  
+
   finegray(as.formula(paste("Surv(fg_time, fg_event) ~",
                             paste(keep, collapse = " + "))),
            data    = df,
@@ -626,10 +544,10 @@ fg_expand <- function(data, time_var, cause_var, rhs, weight_var = "IPCW") {
 #Per-subject predicted CIF
 fg_predict_cif <- function(fit, newdata, times) {
   bh <- if (!is.null(fit$fg_basehaz)) fit$fg_basehaz else basehaz(fit, centered = FALSE)
-  
+
   #Step function: H0 = 0 before the first event, last value carried forward
   H0 <- c(0, bh$hazard)[findInterval(times, bh$time) + 1L]
-  
+
   cf <- coef(fit)
   cf[is.na(cf)] <- 0   #aliased coefficient, e.g. an empty level in a resample
   mm <- model.matrix(delete.response(terms(fit)),
@@ -637,7 +555,7 @@ fg_predict_cif <- function(fit, newdata, times) {
                      contrasts.arg = fit$contrasts,
                      xlev          = fit$xlevels)
   lp <- as.vector(mm[, names(cf), drop = FALSE] %*% cf)
-  
+
   1 - exp(-outer(exp(lp), H0))
 }
 
@@ -659,259 +577,153 @@ fg_predict_cif_timereg <- function(fit, newdata, times) {
   cif
 }
 
-#Function to calculate treatment effect with FG model + data
-# Adapted for the finegray + coxph fit.  Same arguments and the same one-row
-# tibble (frac_pred_E / frac_pred_N) as the mets::cifreg version; the actual
-# prediction is delegated to get_marginal_curve() so there is a single
-# standardisation implementation.
-standardized_contrast_FG <- function(fit, data, time_point,
-                                     clone_var = "clone", use_timereg = FALSE) {
-  curve <- get_marginal_curve(fit, data, time_point, clone_var = clone_var,
-                              use_timereg = use_timereg)
-  tibble(
-    frac_pred_E = curve$pred_E[1],
-    frac_pred_N = curve$pred_N[1]
-  )
+#Function to calculate treatment effect with FG model + data.
+#Returns c(E = , N = ): standardized cumulative incidence at time_point.  The
+#prediction is delegated to get_marginal_curve() so there is a single
+#standardisation implementation.
+standardized_contrast_FG <- function(fit, data, time_point, clone_var = "clone") {
+  curve <- get_marginal_curve(fit, data, time_point, clone_var = clone_var)
+  c(E = curve$pred_E[1], N = curve$pred_N[1])
+}
+
+#Regression right hand sides: clone only ("simple") or clone + baseline ("MV").
+#  main    : most models
+#  icuint  : Fine-Gray models with a clone x ICU type interaction
+#  timereg : timereg Fine-Gray, clone effect varies over time, the rest const()
+model_rhs <- function(type_reg) {
+  if (type_reg == "simple") {
+    return(list(main = "clone", icuint = "clone", timereg = "clone"))
+  }
+  main <- paste(c("clone", base_vars), collapse = " + ")
+  list(main    = main,
+       icuint  = paste(main, " + clone * ICU_type"),
+       timereg = paste(c("clone", paste0("const(", base_vars, ")")), collapse = " + "))
+}
+
+#Fine-Gray model (survival package) on an expanded risk set from fg_expand().
+#A weighted Cox model on that data IS the Fine-Gray model: exp(coef) is a
+#subdistribution hazard ratio.  robust + cluster because the expansion puts
+#several correlated rows on each subject.  The baseline cumulative hazard is
+#cached so the curve helpers need nothing but the fitted object.
+fit_fg_coxph <- function(fg_df, rhs) {
+  fit <- coxph(as.formula(paste("Surv(fgstart, fgstop, fgstatus) ~", rhs)),
+               data    = fg_df,
+               weights = fgwt,
+               robust  = TRUE,
+               cluster = eb_clone)
+  fit$fg_basehaz <- basehaz(fit, centered = FALSE)
+  fit
+}
+
+#Fine-Gray model (timereg package). model = "prop" is the Fine-Gray model on
+#the cloglog scale:  P(T <= t, cause = 1 | X, Z) = 1 - exp(-exp(X'A(t) + Z'gamma))
+#The effect of the non-const() terms (clone) is allowed to vary over time.
+#n_sim drives the resampling behind the non-parametric tests.
+fit_fg_timereg <- function(sample_df, time_var, cause_var, rhs, n_sim) {
+  comp.risk(as.formula(paste0("Event(", time_var, ",", cause_var, ") ~ ", rhs)),
+            data    = as.data.frame(sample_df),
+            cause   = 1,       #Per FG variables definitions above.
+            n.sim   = n_sim,
+            model   = "prop",
+            weights = sample_df$IPCW)
 }
 
 model_outcomes <- function(sample_df, iteration_n, type_reg = "MV", trimmed_weights = FALSE) {
-  
-  #Regression type sets the RHS of the formula
-  if (type_reg == "simple") {
-    mv_rhs <- 'clone'
-    mv_rhs_fg_dc <- 'clone'
-    mv_rhs_fg_icu <- 'clone'
-    mv_rhs_timereg <- 'clone'
-  } else {
-    mv_rhs <- paste(c("clone", base_vars), collapse = " + ")
-    mv_rhs_fg_dc <- paste(mv_rhs," + clone * ICU_type")
-    mv_rhs_fg_icu <- paste(mv_rhs," + clone * ICU_type")
-    mv_rhs_timereg <- paste(c('clone',
-                              paste0(paste0('const(',base_vars),')')),
-                            collapse = ' + ')
-  }
+  rhs <- model_rhs(type_reg)
   
   #Trimmed versus untrimmed weights
-  if (trimmed_weights) {
-    sample_df$IPCW <- sample_df$IPCW_trim
-    trim_text <- "trimmed"
-  } else {
-    trim_text <- "original"
-  }
+  if (trimmed_weights) sample_df$IPCW <- sample_df$IPCW_trim
+  trim_text <- if (trimmed_weights) "trimmed" else "original"
   
   #Testing for non-parametric values in the Fine-Gray model should
   #only be done on the first original sample
-  if (iteration_n == 0) {
-    n_sim <- resample_N
-  } else {
-    n_sim <- 0
-  }
+  n_sim <- if (iteration_n == 0) resample_N else 0
   
-  #Models declared globally so they can be reviewed for the original sample.
+  # ---- Fit all models --------------------------------------------------------
+  f <- list()
   ##### VFD: ZINB #####
-  fit_vfd       <<- zeroinfl(as.formula(paste("vent_free_days ~", mv_rhs, "| 1")),
-                             data = sample_df, dist = "negbin", weights = IPCW)
-  vfd_con       <- standardized_contrast(fit_vfd, sample_df)
-  
+  f$vfd       <- zeroinfl(as.formula(paste("vent_free_days ~", rhs$main, "| 1")),
+                          data = sample_df, dist = "negbin", weights = IPCW)
   ##### ICU LOS: Poisson #####
-  fit_icu_los   <<- glm(as.formula(paste("icu_los_days ~", mv_rhs)),
-                        data = sample_df, family = poisson(),   weights = IPCW)
-  icu_con       <- standardized_contrast(fit_icu_los, sample_df)
-  
-  ##### Hospital mortality: Binary #####
-  fit_dead_hosp <<- glm(as.formula(paste("is_dead_hosp ~", mv_rhs)),
-                        data = sample_df, family = binomial(),  weights = IPCW)
-  dead_hosp_con <- standardized_contrast(fit_dead_hosp, sample_df)
-  
-  ##### 30-day mortality: Binary #####
-  fit_dead_30   <<- glm(as.formula(paste("is_dead_30 ~", mv_rhs)),
-                        data = sample_df, family = binomial(),  weights = IPCW)
-  dead_30_con   <- standardized_contrast(fit_dead_30, sample_df)
-  
-  ##### 1-year mortality: Binary #####
-  fit_dead_365  <<- glm(as.formula(paste("is_dead_365 ~", mv_rhs)),
-                        data = sample_df, family = binomial(),  weights = IPCW)
-  dead_365_con  <- standardized_contrast(fit_dead_365, sample_df)
-  
+  f$icu_los   <- glm(as.formula(paste("icu_los_days ~", rhs$main)),
+                     data = sample_df, family = poisson(),  weights = IPCW)
+  ##### Hospital, 30-day and 1-year mortality: Binary #####
+  f$dead_hosp <- glm(as.formula(paste("is_dead_hosp ~", rhs$main)),
+                     data = sample_df, family = binomial(), weights = IPCW)
+  f$dead_30   <- glm(as.formula(paste("is_dead_30 ~", rhs$main)),
+                     data = sample_df, family = binomial(), weights = IPCW)
+  f$dead_365  <- glm(as.formula(paste("is_dead_365 ~", rhs$main)),
+                     data = sample_df, family = binomial(), weights = IPCW)
   ##### Discharge destination: Multinomial (baseline covariates only) #####
   #Hessian is only needed for the regression summary of the original sample.
-  fit_discharge <<- multinom(as.formula(paste("discharge_category ~", mv_rhs)),
-                             data = sample_df, weights = IPCW,
-                             Hess = (iteration_n == 0), maxit = 1000, trace = FALSE)
-  discharge_con <- standardized_contrast_multinom(fit_discharge, sample_df)
+  f$discharge <- multinom(as.formula(paste("discharge_category ~", rhs$main)),
+                          data = sample_df, weights = IPCW,
+                          Hess = (iteration_n == 0), maxit = 1000, trace = FALSE)
   
-  #### Hospital mortality: Fine-Grey (against discharge alive, survival package) ###
-  #Step 1 -- expand to the subdistribution risk set.  The IPCW goes in here as
-  #the case weight, so the returned fgwt is censoring weight * IPCW.
-  fg_dc  <- fg_expand(sample_df, "dc_fg_time", "dc_fg_cause", mv_rhs)
+  #### Fine-Gray: hospital mortality (vs discharge alive) and ICU discharge
+  #### alive (vs death), each as survival / ICU interaction / timereg models.
+  #The expanded risk set only depends on the variables in the model, which are
+  #the same for the main and ICU interaction formulas, so expand once per
+  #outcome.  The IPCW goes in as the case weight, so fgwt = censoring weight * IPCW.
+  fg_dc  <- fg_expand(sample_df, "dc_fg_time",  "dc_fg_cause",  rhs$icuint)
+  f$dead_fg_surv    <- fit_fg_coxph(fg_dc, rhs$main)
+  f$dead_fg_icuint  <- fit_fg_coxph(fg_dc, rhs$icuint)
+  f$dead_fg_timereg <- fit_fg_timereg(sample_df, "dc_fg_time", "dc_fg_cause",
+                                      rhs$timereg, n_sim)
   
-  #Step 2 -- weighted Cox model on the expanded data.  This IS the Fine-Gray
-  #model: exp(coef) is a subdistribution hazard ratio.  robust + cluster
-  #because the expansion puts several correlated rows on each subject.
-  fit_dc <- coxph(as.formula(paste("Surv(fgstart, fgstop, fgstatus) ~", mv_rhs)),
-                  data    = fg_dc,
-                  weights = fgwt,
-                  robust  = TRUE,
-                  cluster = eb_clone)
+  fg_icu <- fg_expand(sample_df, "icu_fg_time", "icu_fg_cause", rhs$icuint)
+  f$icu_fg_surv     <- fit_fg_coxph(fg_icu, rhs$main)
+  f$icu_fg_icuint   <- fit_fg_coxph(fg_icu, rhs$icuint)
+  f$icu_fg_timereg  <- fit_fg_timereg(sample_df, "icu_fg_time", "icu_fg_cause",
+                                      rhs$timereg, n_sim)
   
-  #Cache the baseline cumulative hazard while the expanded frame is still in
-  #scope; the curve helpers then need nothing but the fitted object.
-  fit_dc$fg_basehaz <- basehaz(fit_dc, centered = FALSE)
-  fit_dead_fg_surv <<- fit_dc
+  #Saved globally so they can be reviewed (regression summary, curves).
+  fits <<- f
   
-  dead_FG_surv_30_con  <- standardized_contrast_FG(fit_dead_fg_surv, sample_df, 30)
-  dead_FG_surv_90_con  <- standardized_contrast_FG(fit_dead_fg_surv, sample_df, 90)
+  # ---- Standardized predictions, clone E versus clone N ----------------------
+  preds <- list(VFD       = standardized_contrast(f$vfd,       sample_df),
+                ICU_LOS   = standardized_contrast(f$icu_los,   sample_df),
+                dead_hosp = standardized_contrast(f$dead_hosp, sample_df),
+                dead_30   = standardized_contrast(f$dead_30,   sample_df),
+                dead_365  = standardized_contrast(f$dead_365,  sample_df))
+  #Fine-Gray cumulative incidence at these days, e.g. dead_FG_surv_30
+  fg_days <- list(dead = c(30, 90), icu = c(10, 30))
+  for (outcome in names(fg_days)) {
+    for (model in c("surv", "icuint", "timereg")) {
+      for (day in fg_days[[outcome]]) {
+        preds[[paste0(outcome, "_FG_", model, "_", day)]] <-
+          standardized_contrast_FG(f[[paste0(outcome, "_fg_", model)]], sample_df, day)
+      }
+    }
+  }
   
-  #### Hospital mortality: Fine-Grey (against discharge alive, with ICU type interaction) ###
-  fg_dc  <- fg_expand(sample_df, "dc_fg_time", "dc_fg_cause", mv_rhs_fg_dc)
-  fit_dc <- coxph(as.formula(paste("Surv(fgstart, fgstop, fgstatus) ~", mv_rhs_fg_dc)),
-                  data    = fg_dc,
-                  weights = fgwt,
-                  robust  = TRUE,
-                  cluster = eb_clone)
-  fit_dc$fg_basehaz <- basehaz(fit_dc, centered = FALSE)
-  fit_dead_fg_icuint <<- fit_dc
-  dead_FG_icuint_30_con  <- standardized_contrast_FG(fit_dead_fg_icuint, sample_df, 30)
-  dead_FG_icuint_90_con  <- standardized_contrast_FG(fit_dead_fg_icuint, sample_df, 90)
+  #Organize outcome into a single row of a data frame: <name>_N and <name>_E
+  output_df <- data.frame(iteration = iteration_n, type = type_reg, trim = trim_text)
+  for (nm in names(preds)) {
+    output_df[[paste0(nm, "_N")]] <- preds[[nm]][["N"]]
+    output_df[[paste0(nm, "_E")]] <- preds[[nm]][["E"]]
+  }
+  output_df <- cbind(output_df, standardized_contrast_multinom(f$discharge, sample_df))
   
-  #### Hospital mortality: Fine-Grey (against discharge alive, timereg package) ###
-  #model = "prop" is the Fine-Gray model on the cloglog scale:
-  #  P(T <= t, cause = 1 | X, Z) = 1 - exp(-exp(X'A(t) + Z'gamma))
-  #The effect of the treatment variable (clone) is allowed to vary over time.
-  #n.sim drives the resampling behind the non-parametric tests; set it to 0
-  #inside the bootstrap if the run time becomes a problem.
-  fit_dead_fg_timereg <<- comp.risk(
-    as.formula(paste("Event(dc_fg_time,dc_fg_cause) ~", mv_rhs_timereg)),
-    data    = as.data.frame(sample_df),
-    cause   = 1,       #Per FG variables definitions above.
-    n.sim   = n_sim,
-    model   = "prop",
-    weights = sample_df$IPCW
-  )
-  dead_FG_timereg_30_con  <- standardized_contrast_FG(fit_dead_fg_timereg,
-                                                      sample_df, 30, use_timereg = TRUE)
-  dead_FG_timereg_90_con  <- standardized_contrast_FG(fit_dead_fg_timereg,
-                                                      sample_df, 90, use_timereg = TRUE)
+  #Calculate differences and ratios for every outcome
+  for (nm in c(names(preds), paste0("dc_", dc_keys))) {
+    col_E <- paste0(nm, "_E"); col_N <- paste0(nm, "_N")
+    output_df[[paste0(nm, "_diff")]] <- output_df[[col_E]] - output_df[[col_N]]
+    output_df[[paste0(nm, "_RR")]]   <- output_df[[col_E]] / output_df[[col_N]]
+  }
   
-  #### ICU LOS: Fine-Grey (against death, survival package) ###
-  fg_icu  <- fg_expand(sample_df, "icu_fg_time", "icu_fg_cause", mv_rhs)
-  fit_icu <- coxph(as.formula(paste("Surv(fgstart, fgstop, fgstatus) ~", mv_rhs)),
-                   data    = fg_icu,
-                   weights = fgwt,
-                   robust  = TRUE,
-                   cluster = eb_clone)
-  fit_icu$fg_basehaz <- basehaz(fit_icu, centered = FALSE)
-  fit_icu_fg_surv <<- fit_icu
-  icu_FG_surv_10_con  <- standardized_contrast_FG(fit_icu_fg_surv, sample_df, 10)
-  icu_FG_surv_30_con  <- standardized_contrast_FG(fit_icu_fg_surv, sample_df, 30)
-  
-  #### ICU LOS: Fine-Grey (against death, with ICU type interaction) ###
-  fg_icu  <- fg_expand(sample_df, "icu_fg_time", "icu_fg_cause", mv_rhs_fg_icu)
-  fit_icu <- coxph(as.formula(paste("Surv(fgstart, fgstop, fgstatus) ~", mv_rhs_fg_icu)),
-                   data    = fg_icu,
-                   weights = fgwt,
-                   robust  = TRUE,
-                   cluster = eb_clone)
-  fit_icu$fg_basehaz <- basehaz(fit_icu, centered = FALSE)
-  fit_icu_fg_icuint <<- fit_icu
-  icu_FG_icuint_10_con  <- standardized_contrast_FG(fit_icu_fg_icuint, sample_df, 10)
-  icu_FG_icuint_30_con  <- standardized_contrast_FG(fit_icu_fg_icuint, sample_df, 30)
-  
-  #### ICU LOS: Fine-Grey (against death, timereg package) ###
-  fit_icu_fg_timereg <<- comp.risk(
-    as.formula(paste("Event(icu_fg_time,icu_fg_cause) ~", mv_rhs_timereg)),
-    data    = as.data.frame(sample_df),
-    cause   = 1,       #Per FG variables definitions above.
-    n.sim   = n_sim,
-    model   = "prop",
-    weights = sample_df$IPCW
-  )
-  icu_FG_timereg_10_con  <- standardized_contrast_FG(fit_icu_fg_timereg,
-                                                     sample_df, 10, use_timereg=TRUE)
-  icu_FG_timereg_30_con  <- standardized_contrast_FG(fit_icu_fg_timereg,
-                                                     sample_df, 30, use_timereg=TRUE)
-  
-  #Organize outcome into a single row of a data frame
-  output_df <- data.frame(
-    iteration   = iteration_n,
-    type        = type_reg,
-    trim        = trim_text,
-    VFD_N       = vfd_con$mean_pred_N,
-    VFD_E       = vfd_con$mean_pred_E,
-    ICU_LOS_N   = icu_con$mean_pred_N,
-    ICU_LOS_E   = icu_con$mean_pred_E,
-    dead_hosp_N = dead_hosp_con$mean_pred_N,
-    dead_hosp_E = dead_hosp_con$mean_pred_E,
-    dead_30_N   = dead_30_con$mean_pred_N,
-    dead_30_E   = dead_30_con$mean_pred_E,
-    dead_365_N  = dead_365_con$mean_pred_N,
-    dead_365_E  = dead_365_con$mean_pred_E,
-    dead_FG_surv_30_N = dead_FG_surv_30_con$frac_pred_N,
-    dead_FG_surv_30_E = dead_FG_surv_30_con$frac_pred_E,
-    dead_FG_surv_90_N = dead_FG_surv_90_con$frac_pred_N,
-    dead_FG_surv_90_E = dead_FG_surv_90_con$frac_pred_E,
-    dead_FG_icuint_30_N = dead_FG_icuint_30_con$frac_pred_N,
-    dead_FG_icuint_30_E = dead_FG_icuint_30_con$frac_pred_E,
-    dead_FG_icuint_90_N = dead_FG_icuint_90_con$frac_pred_N,
-    dead_FG_icuint_90_E = dead_FG_icuint_90_con$frac_pred_E,
-    dead_FG_timereg_30_N = dead_FG_timereg_30_con$frac_pred_N,
-    dead_FG_timereg_30_E = dead_FG_timereg_30_con$frac_pred_E,
-    dead_FG_timereg_90_N = dead_FG_timereg_90_con$frac_pred_N,
-    dead_FG_timereg_90_E = dead_FG_timereg_90_con$frac_pred_E,
-    icu_FG_surv_10_N = icu_FG_surv_10_con$frac_pred_N,
-    icu_FG_surv_10_E = icu_FG_surv_10_con$frac_pred_E,
-    icu_FG_surv_30_N = icu_FG_surv_30_con$frac_pred_N,
-    icu_FG_surv_30_E = icu_FG_surv_30_con$frac_pred_E,
-    icu_FG_icuint_10_N = icu_FG_icuint_10_con$frac_pred_N,
-    icu_FG_icuint_10_E = icu_FG_icuint_10_con$frac_pred_E,
-    icu_FG_icuint_30_N = icu_FG_icuint_30_con$frac_pred_N,
-    icu_FG_icuint_30_E = icu_FG_icuint_30_con$frac_pred_E,
-    icu_FG_timereg_10_N = icu_FG_timereg_10_con$frac_pred_N,
-    icu_FG_timereg_10_E = icu_FG_timereg_10_con$frac_pred_E,
-    icu_FG_timereg_30_N = icu_FG_timereg_30_con$frac_pred_N,
-    icu_FG_timereg_30_E = icu_FG_timereg_30_con$frac_pred_E
-  )
-  output_df <- cbind(output_df, discharge_con)
-  
-  #Calculate differences and odd-ratios
-  output_df$VFD_diff <- output_df$VFD_E - output_df$VFD_N
-  output_df$VFD_RR <- output_df$VFD_E / output_df$VFD_N
-  output_df$ICU_LOS_diff <- output_df$ICU_LOS_E - output_df$ICU_LOS_N
-  output_df$ICU_LOS_RR <- output_df$ICU_LOS_E / output_df$ICU_LOS_N
-  output_df$dead_hosp_diff <- output_df$dead_hosp_E - output_df$dead_hosp_N
-  output_df$dead_hosp_RR <- output_df$dead_hosp_E / output_df$dead_hosp_N
-  output_df$dead_30_diff <- output_df$dead_30_E - output_df$dead_30_N
-  output_df$dead_30_RR <- output_df$dead_30_E / output_df$dead_30_N
-  output_df$dead_365_diff <- output_df$dead_365_E - output_df$dead_365_N
-  output_df$dead_365_RR <- output_df$dead_365_E / output_df$dead_365_N
-  output_df$dead_FG_surv_30_diff <- output_df$dead_FG_surv_30_E - output_df$dead_FG_surv_30_N
-  output_df$dead_FG_surv_30_RR <- output_df$dead_FG_surv_30_E / output_df$dead_FG_surv_30_N
-  output_df$dead_FG_surv_90_diff <- output_df$dead_FG_surv_90_E - output_df$dead_FG_surv_90_N
-  output_df$dead_FG_surv_90_RR <- output_df$dead_FG_surv_90_E / output_df$dead_FG_surv_90_N
-  output_df$dead_FG_icuint_30_diff <- output_df$dead_FG_icuint_30_E - output_df$dead_FG_icuint_30_N
-  output_df$dead_FG_icuint_30_RR <- output_df$dead_FG_icuint_30_E / output_df$dead_FG_icuint_30_N
-  output_df$dead_FG_icuint_90_diff <- output_df$dead_FG_icuint_90_E - output_df$dead_FG_icuint_90_N
-  output_df$dead_FG_icuint_90_RR <- output_df$dead_FG_icuint_90_E / output_df$dead_FG_icuint_90_N
-  output_df$dead_FG_timereg_30_diff <- output_df$dead_FG_timereg_30_E - output_df$dead_FG_timereg_30_N
-  output_df$dead_FG_timereg_30_RR <- output_df$dead_FG_timereg_30_E / output_df$dead_FG_timereg_30_N
-  output_df$dead_FG_timereg_90_diff <- output_df$dead_FG_timereg_90_E - output_df$dead_FG_timereg_90_N
-  output_df$dead_FG_timereg_90_RR <- output_df$dead_FG_timereg_90_E / output_df$dead_FG_timereg_90_N
-  output_df$icu_FG_surv_10_diff <- output_df$icu_FG_surv_10_E - output_df$icu_FG_surv_10_N
-  output_df$icu_FG_surv_10_RR <- output_df$icu_FG_surv_10_E / output_df$icu_FG_surv_10_N
-  output_df$icu_FG_surv_30_diff <- output_df$icu_FG_surv_30_E - output_df$icu_FG_surv_30_N
-  output_df$icu_FG_surv_30_RR <- output_df$icu_FG_surv_30_E / output_df$icu_FG_surv_30_N
-  output_df$icu_FG_icuint_10_diff <- output_df$icu_FG_icuint_10_E - output_df$icu_FG_icuint_10_N
-  output_df$icu_FG_icuint_10_RR <- output_df$icu_FG_icuint_10_E / output_df$icu_FG_icuint_10_N
-  output_df$icu_FG_icuint_30_diff <- output_df$icu_FG_icuint_30_E - output_df$icu_FG_icuint_30_N
-  output_df$icu_FG_icuint_30_RR <- output_df$icu_FG_icuint_30_E / output_df$icu_FG_icuint_30_N
-  output_df$icu_FG_timereg_10_diff <- output_df$icu_FG_timereg_10_E - output_df$icu_FG_timereg_10_N
-  output_df$icu_FG_timereg_10_RR <- output_df$icu_FG_timereg_10_E / output_df$icu_FG_timereg_10_N
-  output_df$icu_FG_timereg_30_diff <- output_df$icu_FG_timereg_30_E - output_df$icu_FG_timereg_30_N
-  output_df$icu_FG_timereg_30_RR <- output_df$icu_FG_timereg_30_E / output_df$icu_FG_timereg_30_N
-  for (key in dc_keys) {
-    col_E <- paste0("dc_", key, "_E"); col_N <- paste0("dc_", key, "_N")
-    output_df[[paste0("dc_", key, "_diff")]] <- output_df[[col_E]] - output_df[[col_N]]
-    output_df[[paste0("dc_", key, "_RR")]]   <- output_df[[col_E]] / output_df[[col_N]]
+  #Sub-distribution hazard ratios (exp(coef), every term) from the parametric
+  #and ICU interaction Fine-Gray models, e.g. dead_FG_surv_sHR_cloneE or
+  #dead_FG_icuint_sHR_cloneE_x_ICU_typeMedical_ICU. Simple models only have
+  #cloneE; the MV models also have the covariate terms.
+  for (outcome in c("dead", "icu")) {
+    for (model in c("surv", "icuint")) {
+      cf <- coef(f[[paste0(outcome, "_fg_", model)]])
+      terms_clean <- gsub("[^A-Za-z0-9]+", "_", gsub(":", "_x_", names(cf)))
+      for (k in seq_along(cf)) {
+        output_df[[paste0(outcome, "_FG_", model, "_sHR_", terms_clean[k])]] <- exp(unname(cf[k]))
+      }
+    }
   }
   
   return(output_df)
@@ -926,8 +738,34 @@ model_outcomes <- function(sample_df, iteration_n, type_reg = "MV", trimmed_weig
 time_grid_dc <- 0:dc_horizon
 time_grid_icu <- 0:icu_los_horizon
 
+#Every curve that is bootstrapped and plotted (each for original and trimmed
+#weights).  Marginal Fine-Gray curves name their model in `fits`; the weighted
+#Aalen-Johansen curves of the observed data name their time / cause columns.
+#title has a %s for the weight type.
+curve_specs <- list(
+  dc_surv     = list(fit = "dead_fg_surv",    grid = "dc",  file = "mortality_curve_surv",
+                     model_type = "MV", title = "Predicted Hospital Mortality CIF (%s weights)"),
+  dc_icuint   = list(fit = "dead_fg_icuint",  grid = "dc",  file = "mortality_curve_icuint",
+                     model_type = "MV", title = "Predicted Hospital Mortality CIF (%s weights, ICU interaction)"),
+  dc_timereg  = list(fit = "dead_fg_timereg", grid = "dc",  file = "mortality_curve_timereg",
+                     model_type = "MV", title = "Predicted Hospital Mortality CIF (%s weights, non-parametric effect)"),
+  icu_surv    = list(fit = "icu_fg_surv",     grid = "icu", file = "icu_curve_surv",
+                     model_type = "MV", title = "Predicted ICU LOS CIF (%s weights)"),
+  icu_icuint  = list(fit = "icu_fg_icuint",   grid = "icu", file = "icu_curve_icuint",
+                     model_type = "MV", title = "Predicted ICU LOS CIF (%s weights, ICU interaction)"),
+  icu_timereg = list(fit = "icu_fg_timereg",  grid = "icu", file = "icu_curve_timereg",
+                     model_type = "MV", title = "Predicted ICU LOS CIF (%s weights, non-parametric effect)"),
+  aj_dc       = list(time = "dc_fg_time",  cause = "dc_fg_cause",  grid = "dc",  file = "mortality_curve",
+                     model_type = "AJ", title = "Weighted Hospital Mortality CIF (%s)"),
+  aj_icu      = list(time = "icu_fg_time", cause = "icu_fg_cause", grid = "icu", file = "icu_curve",
+                     model_type = "AJ", title = "Weighted ICU LOS CIF (%s)")
+)
+curve_grid <- function(spec) if (spec$grid == "dc") time_grid_dc else time_grid_icu
+
+#timereg fits (class "comprisk") need their own prediction function.
 get_marginal_curve <- function(fit, data, times, clone_var = "clone",
-                               trimmed_weights = FALSE, use_timereg=FALSE) {
+                               trimmed_weights = FALSE,
+                               use_timereg = inherits(fit, "comprisk")) {
   
   #Trimmed versus untrimmed weights
   if (trimmed_weights) {
@@ -961,8 +799,8 @@ get_aj_curve <- function(treat, time_to, cause, weights, times) {
   
   #Weighted survival fit
   fit_aj <- survfit(Surv(time, cause, type="mstate") ~ treat,
-                    data = data, weights = weight, 
-                    conf.type="none", robust=TRUE)
+                     data = data, weights = weight, 
+                     conf.type="none", robust=TRUE)
   
   # extend = TRUE carries the last estimate forward past the final event
   # time instead of dropping those rows
@@ -982,6 +820,26 @@ get_aj_curve <- function(treat, time_to, cause, weights, times) {
     pred_E = parts[["E"]],
     pred_N = parts[["N"]]
   )
+}
+
+#All curves in curve_specs for one data set and weight type, named
+#curve_<name>_<original|trimmed>.  The Fine-Gray curves use the models in
+#`fits`, so call this right after the MV model_outcomes() for the same weights.
+compute_curves <- function(df, trimmed_weights) {
+  trim_text <- if (trimmed_weights) "trimmed" else "original"
+  wt_col    <- if (trimmed_weights) "IPCW_trim" else "IPCW"
+  curves <- list()
+  for (nm in names(curve_specs)) {
+    spec <- curve_specs[[nm]]
+    curves[[paste0("curve_", nm, "_", trim_text)]] <- if (!is.null(spec$fit)) {
+      get_marginal_curve(fits[[spec$fit]], df, curve_grid(spec),
+                         trimmed_weights = trimmed_weights)
+    } else {
+      get_aj_curve(df$clone, df[[spec$time]], df[[spec$cause]], df[[wt_col]],
+                   curve_grid(spec))
+    }
+  }
+  curves
 }
 # =============================================================================
 # 8.  RESULTS ORGANISATION
@@ -1045,7 +903,7 @@ extract_finegray_table <- function(fit, model_name) {
   sm     <- summary(fit)$coefficients
   se_col <- if ("robust se" %in% colnames(sm)) "robust se" else "se(coef)"
   p_col  <- grep("^Pr\\(", colnames(sm), value = TRUE)[1]
-  
+
   main <- data.frame(
     model     = model_name,
     component = "main",
@@ -1076,7 +934,7 @@ extract_finegray_table <- function(fit, model_name) {
     df        = z[, "df"],
     row.names = NULL, stringsAsFactors = FALSE
   )
-  
+
   rbind(main, ph)
 }
 
@@ -1162,40 +1020,33 @@ extract_finegray_table_timereg <- function(fit, model_name) {
   rownames(out) <- NULL
   out
 }
-sumarize_regressions <- function (contrast_rows, file_name_in) {
+sumarize_regressions <- function(contrast_rows, file_name_in) {
   #Contrast rows includes the predicted contrast.
-  #Note this replies in the regression models saved currently as global label.
-  
-  #Create tabs
-  tab_vfd      <- extract_zeroinfl_table(fit_vfd,      "vent_free_days")
-  tab_icu_los  <- extract_glm_table(fit_icu_los,       "icu_los_days")
-  tab_dead_hosp<- extract_glm_table(fit_dead_hosp,     "is_dead_hosp")
-  tab_dead_30  <- extract_glm_table(fit_dead_30,       "is_dead_30")
-  tab_dead_365 <- extract_glm_table(fit_dead_365,      "is_dead_365")
-  tab_discharge <- extract_multinom_table(fit_discharge, "discharge_category")
-  tab_dead_fg_surv <- extract_finegray_table(fit_dead_fg_surv, "dead_fg_surv")
-  tab_dead_fg_icuint <- extract_finegray_table(fit_dead_fg_icuint, "dead_fg_icuint")
-  tab_dead_fg_timereg <- extract_finegray_table_timereg(fit_dead_fg_timereg, "dead_fg_timereg")
-  tab_icu_fg_surv <- extract_finegray_table(fit_icu_fg_surv, "icu_los_fg_surv")
-  tab_icu_fg_icuint <- extract_finegray_table(fit_icu_fg_icuint, "icu_los_fg_icuint")
-  tab_icu_fg_timereg <- extract_finegray_table_timereg(fit_icu_fg_timereg, "icu_los_fg_timereg")
+  #Note this relies on the regression models currently saved in the global `fits`.
+  #One sheet per model, in this order, then the predicted contrast.
+  sheets <- list(
+    VFD                = extract_zeroinfl_table(fits$vfd,               "vent_free_days"),
+    ICU_LOS            = extract_glm_table(fits$icu_los,                "icu_los_days"),
+    Hosp               = extract_glm_table(fits$dead_hosp,              "is_dead_hosp"),
+    `30Day`            = extract_glm_table(fits$dead_30,                "is_dead_30"),
+    `1Year`            = extract_glm_table(fits$dead_365,               "is_dead_365"),
+    Discharge          = extract_multinom_table(fits$discharge,         "discharge_category"),
+    hosp_fg_survival   = extract_finegray_table(fits$dead_fg_surv,      "dead_fg_surv"),
+    hosp_fg_icuint     = extract_finegray_table(fits$dead_fg_icuint,    "dead_fg_icuint"),
+    hosp_fg_timereg    = extract_finegray_table_timereg(fits$dead_fg_timereg, "dead_fg_timereg"),
+    ICU_fg_surv        = extract_finegray_table(fits$icu_fg_surv,       "icu_los_fg_surv"),
+    ICU_fg_icuint      = extract_finegray_table(fits$icu_fg_icuint,     "icu_los_fg_icuint"),
+    ICU_fg_timereg     = extract_finegray_table_timereg(fits$icu_fg_timereg, "icu_los_fg_timereg"),
+    Predicted_Contrast = contrast_rows
+  )
   
   #Save to excel file
   wb <- createWorkbook()
-  addWorksheet(wb, "VFD");             writeData(wb, "VFD",              tab_vfd)
-  addWorksheet(wb, "ICU_LOS");         writeData(wb, "ICU_LOS",          tab_icu_los)
-  addWorksheet(wb, "Hosp");            writeData(wb, "Hosp",             tab_dead_hosp)
-  addWorksheet(wb, "30Day");           writeData(wb, "30Day",            tab_dead_30)
-  addWorksheet(wb, "1Year");           writeData(wb, "1Year",            tab_dead_365)
-  addWorksheet(wb, "Discharge");       writeData(wb, "Discharge",        tab_discharge)
-  addWorksheet(wb, "hosp_fg_survival"); writeData(wb, "hosp_fg_survival", tab_dead_fg_surv)
-  addWorksheet(wb, "hosp_fg_icuint"); writeData(wb, "hosp_fg_icuint", tab_dead_fg_icuint)
-  addWorksheet(wb, "hosp_fg_timereg"); writeData(wb, "hosp_fg_timereg", tab_dead_fg_timereg)
-  addWorksheet(wb, "ICU_fg_surv"); writeData(wb, "ICU_fg_surv", tab_icu_fg_surv)
-  addWorksheet(wb, "ICU_fg_icuint"); writeData(wb, "ICU_fg_icuint", tab_icu_fg_icuint)
-  addWorksheet(wb, "ICU_fg_timereg"); writeData(wb, "ICU_fg_timereg", tab_icu_fg_timereg)
-  addWorksheet(wb, "Predicted_Contrast"); writeData(wb, "Predicted_Contrast", contrast_rows)
-  saveWorkbook(wb, file = file.path(output_folder, "final",file_name_in),
+  for (nm in names(sheets)) {
+    addWorksheet(wb, nm)
+    writeData(wb, nm, sheets[[nm]])
+  }
+  saveWorkbook(wb, file = file.path(output_folder, "final", file_name_in),
                overwrite = TRUE)
 }
 # =============================================================================
@@ -1222,274 +1073,144 @@ bootstrap_sample <- function(df, block_col = "encounter_block") {
   return(as.data.frame(bootstrap_df))
 }
 
-bootstrap_all <- function(boot_in_df) {
-  # ---- Bootstrap curves for confidence bands ----
-  #FG curves
-  curve_boot_dc_surv_original <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                       dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_dc_surv_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                      dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_dc_icuint_original <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                         dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_dc_icuint_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                        dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_dc_timereg_original <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                          dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_dc_timereg_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                         dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_icu_surv_original <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                        dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_icu_surv_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                       dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_icu_icuint_original <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                          dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_icu_icuint_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                         dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_icu_timereg_original <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                           dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_icu_timereg_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                          dimnames = list(NULL, NULL, c("E", "N")))
-  
-  #AJ curves
-  curve_boot_aj_dc_original <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                     dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_aj_dc_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_dc), 2),
-                                    dimnames = list(NULL, NULL, c("E", "N")))
-  
-  curve_boot_aj_icu_original <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                      dimnames = list(NULL, NULL, c("E", "N")))
-  curve_boot_aj_icu_trimmed <- array(NA_real_, dim = c(resample_N, length(time_grid_icu), 2),
-                                     dimnames = list(NULL, NULL, c("E", "N")))
-  
-  
-  #Create an outcomes data frame for bootstrapping
-  out_boot_df <- data.frame()
-  regression_failure_count <- 0
-  
-  for (sample_i in 1:resample_N) {
-    sample_df <- bootstrap_sample(boot_in_df)
-    sample_df <- clone_and_weight(sample_df)
-    sample_boot_df <- data.frame()
-    
-    #Run 4x regression models (original/trimmed) and (MV/simple)
-    #Use a try catch to catch any resamples that results in regression to fail.
-    ####### original - simple
-    regression_failure <- tryCatch({
-      sample_boot_df <- rbind(sample_boot_df,
-                              model_outcomes(sample_df,sample_i,
-                                             type_reg = "simple",
-                                             trimmed_weights = FALSE))
-      ####### trimmed - simple
-      sample_boot_df <- rbind(sample_boot_df,
-                              model_outcomes(sample_df,sample_i,
-                                             type_reg = "simple",
-                                             trimmed_weights = TRUE))
-      
-      
-      ####### original - MV (with curves)
-      sample_boot_df <- rbind(sample_boot_df,
-                              model_outcomes(sample_df,sample_i,
-                                             type_reg = "MV",
-                                             trimmed_weights = FALSE))
-      
-      curve_b <- get_marginal_curve(fit_dead_fg_surv, sample_df, time_grid_dc)
-      curve_boot_dc_surv_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_surv_original[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_dead_fg_icuint, sample_df, time_grid_dc)
-      curve_boot_dc_icuint_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_icuint_original[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_dead_fg_timereg, sample_df, time_grid_dc, use_timereg=TRUE)
-      curve_boot_dc_timereg_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_timereg_original[sample_i,,"N"] <- curve_b$pred_N
-      
-      curve_b <- get_marginal_curve(fit_icu_fg_surv, sample_df, time_grid_icu)
-      curve_boot_icu_surv_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_surv_original[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_icu_fg_icuint, sample_df, time_grid_icu)
-      curve_boot_icu_icuint_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_icuint_original[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_icu_fg_timereg, sample_df, time_grid_icu, use_timereg=TRUE)
-      curve_boot_icu_timereg_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_timereg_original[sample_i,,"N"] <- curve_b$pred_N
-      
-      ####### trimmed - MV (with curves)
-      sample_boot_df <- rbind(sample_boot_df,
-                              model_outcomes(sample_df,sample_i,
-                                             type_reg = "MV",
-                                             trimmed_weights = TRUE))
-      
-      curve_b <- get_marginal_curve(fit_dead_fg_surv, sample_df,
-                                    time_grid_dc, trimmed_weights = TRUE)
-      curve_boot_dc_surv_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_surv_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_dead_fg_icuint, sample_df,
-                                    time_grid_dc, trimmed_weights = TRUE)
-      curve_boot_dc_icuint_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_icuint_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_dead_fg_timereg, sample_df,
-                                    time_grid_dc, trimmed_weights = TRUE, use_timereg=TRUE)
-      curve_boot_dc_timereg_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_dc_timereg_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      
-      curve_b <- get_marginal_curve(fit_icu_fg_surv, sample_df,
-                                    time_grid_icu, trimmed_weights = TRUE)
-      curve_boot_icu_surv_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_surv_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_icu_fg_icuint, sample_df,
-                                    time_grid_icu, trimmed_weights = TRUE)
-      curve_boot_icu_icuint_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_icuint_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      curve_b <- get_marginal_curve(fit_icu_fg_timereg, sample_df,
-                                    time_grid_icu, trimmed_weights = TRUE, use_timereg=TRUE)
-      curve_boot_icu_timereg_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_icu_timereg_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      
-      out_boot_df <- rbind(out_boot_df, sample_boot_df)
-      print(paste("Completed resample", sample_i))
-      
-      #Plot AJ curves
-      curve_b <- get_aj_curve(sample_df$clone,
-                              sample_df$dc_fg_time,
-                              sample_df$dc_fg_cause,
-                              sample_df$IPCW,
-                              time_grid_dc)
-      curve_boot_aj_dc_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_aj_dc_original[sample_i,,"N"] <- curve_b$pred_N
-      
-      curve_b <- get_aj_curve(sample_df$clone,
-                              sample_df$icu_fg_time,
-                              sample_df$icu_fg_cause,
-                              sample_df$IPCW,
-                              time_grid_icu)
-      curve_boot_aj_icu_original[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_aj_icu_original[sample_i,,"N"] <- curve_b$pred_N
-      
-      curve_b <- curve_b <- get_aj_curve(sample_df$clone,
-                                         sample_df$dc_fg_time,
-                                         sample_df$dc_fg_cause,
-                                         sample_df$IPCW_trim,
-                                         time_grid_dc)
-      curve_boot_aj_dc_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_aj_dc_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      
-      curve_b <- get_aj_curve(sample_df$clone,
-                              sample_df$icu_fg_time,
-                              sample_df$icu_fg_cause,
-                              sample_df$IPCW_trim,
-                              time_grid_icu)
-      curve_boot_aj_icu_trimmed[sample_i,,"E"] <- curve_b$pred_E
-      curve_boot_aj_icu_trimmed[sample_i,,"N"] <- curve_b$pred_N
-      
-      FALSE
-    }, error = function(e) {
-      print(paste("Bootstrap sample ",sample_i," failed. Error:", conditionMessage(e)))
-      print(conditionCall(e))
-      TRUE
-    })
-    if(regression_failure) {
-      regression_failure_count <- regression_failure_count + 1
+# ---- Parallel bootstrap ------------------------------------------------------
+# Each resample is independent, so they run on separate cores with
+# parallel::mclapply (forked R processes, Linux/macOS only). Every forked
+# process has its own copy of the global `fits`, so the <<- assignment inside
+# model_outcomes() cannot collide between resamples.
+
+#One resample: weights, the 4x regression models and all curves.
+#Returns list(ok, rows, curves) and never throws, so one failure cannot stop the run.
+one_resample <- function(sample_i, boot_in_df, seed_i) {
+  set.seed(seed_i) #Reproducible per resample, independent of the number of cores.
+  tryCatch({
+    sample_df <- clone_and_weight(bootstrap_sample(boot_in_df))
+    rows   <- data.frame()
+    curves <- list()
+    for (trim in c(FALSE, TRUE)) {
+      #bind_rows: simple and MV rows have different sHR columns
+      rows <- bind_rows(rows, model_outcomes(sample_df, sample_i, type_reg = "simple",
+                                             trimmed_weights = trim))
+      rows <- bind_rows(rows, model_outcomes(sample_df, sample_i, type_reg = "MV",
+                                             trimmed_weights = trim))
+      #Curves use the MV fits just made, before the next model_outcomes() refits.
+      curves <- c(curves, compute_curves(sample_df, trim))
     }
-    
-  }
+    print(paste("Completed resample", sample_i))
+    list(ok = TRUE, rows = rows, curves = curves)
+  }, error = function(e) {
+    print(paste("Bootstrap sample ", sample_i, " failed. Error:", conditionMessage(e)))
+    print(conditionCall(e))
+    list(ok = FALSE)
+  })
+}
+
+bootstrap_all <- function(boot_in_df) {
+  boot_start <- Sys.time()
+  print(paste("Bootstrapping", resample_N, "resamples on", n_cores, "cores."))
   
-  return(list(outcome_df = out_boot_df,
-              curve_dc_surv_original = curve_boot_dc_surv_original,
-              curve_dc_surv_trimmed = curve_boot_dc_surv_trimmed,
-              curve_dc_icuint_original = curve_boot_dc_icuint_original,
-              curve_dc_icuint_trimmed = curve_boot_dc_icuint_trimmed,
-              curve_dc_timereg_original = curve_boot_dc_timereg_original,
-              curve_dc_timereg_trimmed = curve_boot_dc_timereg_trimmed,
-              curve_icu_surv_original = curve_boot_icu_surv_original,
-              curve_icu_surv_trimmed = curve_boot_icu_surv_trimmed,
-              curve_icu_icuint_original = curve_boot_icu_icuint_original,
-              curve_icu_icuint_trimmed = curve_boot_icu_icuint_trimmed,
-              curve_icu_timereg_original = curve_boot_icu_timereg_original,
-              curve_icu_timereg_trimmed = curve_boot_icu_timereg_trimmed,
-              curve_aj_dc_original = curve_boot_aj_dc_original,
-              curve_aj_dc_trimmed = curve_boot_aj_dc_trimmed,
-              curve_aj_icu_original = curve_boot_aj_icu_original,
-              curve_aj_icu_trimmed = curve_boot_aj_icu_trimmed,
-              regression_failure_count = regression_failure_count))
+  #Seeds are drawn up front in the main process.
+  seeds <- sample.int(.Machine$integer.max, resample_N)
+  
+  #mc.preschedule = FALSE hands out one resample at a time to the next free
+  #core, which balances the load since resamples differ in run time.
+  res <- mclapply(seq_len(resample_N),
+                  function(i) one_resample(i, boot_in_df, seeds[i]),
+                  mc.cores = n_cores, mc.preschedule = FALSE)
+  
+  #A worker killed by the system (e.g. out of memory) returns an error/NULL
+  #instead of our list, so check the structure rather than just $ok.
+  ok <- vapply(res, function(r) is.list(r) && isTRUE(r$ok), logical(1))
+  if (any(!ok)) print(paste("Failed resamples:", paste(which(!ok), collapse = ", ")))
+  
+  #Bootstrap curves for confidence bands: [resample, time, clone]
+  #Failed resamples stay NA, as in the serial version.
+  out <- list(outcome_df = bind_rows(lapply(res[ok], `[[`, "rows")))
+  for (nm in names(curve_specs)) {
+    for (trim_text in c("original", "trimmed")) {
+      key  <- paste0("curve_", nm, "_", trim_text)
+      grid <- curve_grid(curve_specs[[nm]])
+      arr  <- array(NA_real_, dim = c(resample_N, length(grid), 2),
+                    dimnames = list(NULL, NULL, c("E", "N")))
+      for (i in which(ok)) {
+        arr[i, , "E"] <- res[[i]]$curves[[key]]$pred_E
+        arr[i, , "N"] <- res[[i]]$curves[[key]]$pred_N
+      }
+      out[[key]] <- arr
+    }
+  }
+  out$regression_failure_count <- sum(!ok)
+  
+  print(paste("Bootstrapping took",
+              round(as.numeric(difftime(Sys.time(), boot_start, units = "mins")), 1),
+              "minutes."))
+  return(out)
 }
 # =============================================================================
 # 10.  BOOTSTRAPPING RESULTS
 # =============================================================================
 
-#Function to summarize a bootstrapped set of summary statistics
-create_boot_summary_table <- function(df) {
-  # Sort columns alphabetically
-  sorted_cols <- sort(names(df))
+#Function to summarize a bootstrapped set of summary statistics.
+#df holds the primary data row (iteration 0, the point estimate) and the
+#bootstrap rows (iteration >= 1) for one model type and weight type.
+create_boot_summary_table <- function(df, n_blocks) {
+  df <- df[order(df$iteration), ]
+  is_point <- df$iteration == 0
   
-  # Compute summary stats for all numeric columns
+  # Sort columns alphabetically
+  sorted_cols <- sort(setdiff(names(df), c("iteration", "type", "trim")))
+  
+  # Compute summary stats for all numeric columns over the bootstrap rows
   stats <- do.call(rbind, lapply(sorted_cols, function(col) {
-    x <- df[[col]]
+    x <- df[[col]][!is_point]
+    x_clean <- x[!is.na(x)]
     
-    if (is.numeric(x)) {
-      x_clean <- x[!is.na(x)]
-      data.frame(
-        Column    = col,
-        Min       = min(x_clean),
-        P2_5      = quantile(x_clean, 0.025),
-        P5        = quantile(x_clean, 0.05),
-        P25       = quantile(x_clean, 0.25),
-        Median    = median(x_clean),
-        Mean      = mean(x_clean),
-        SD        = sd(x_clean),
-        P75       = quantile(x_clean, 0.75),
-        P95       = quantile(x_clean, 0.95),
-        P97_5     = quantile(x_clean, 0.975),
-        Max       = max(x_clean),
-        N         = length(x_clean),
-        N_Missing = sum(is.na(x)),
-        row.names = NULL
-      )
-    } else {
-      NULL  # skip non-numeric columns
-    }
+    #Skip non-numeric columns and columns with no bootstrap values
+    #(e.g. MV-only sHR terms in the simple model sheets)
+    if (!is.numeric(x) || length(x_clean) == 0) return(NULL)
+    data.frame(
+      Site               = site_name,
+      Column             = col,
+      Point_Estimate     = if (any(is_point)) df[[col]][is_point][1] else NA_real_,
+      Min                = min(x_clean),
+      P2_5               = quantile(x_clean, 0.025),
+      P5                 = quantile(x_clean, 0.05),
+      P25                = quantile(x_clean, 0.25),
+      Median             = median(x_clean),
+      Mean               = mean(x_clean),
+      SD                 = sd(x_clean),
+      P75                = quantile(x_clean, 0.75),
+      P95                = quantile(x_clean, 0.95),
+      P97_5              = quantile(x_clean, 0.975),
+      Max                = max(x_clean),
+      N                  = length(x_clean),
+      N_Missing          = sum(is.na(x)),
+      N_Encounter_Blocks = n_blocks,
+      row.names = NULL
+    )
   }))
   
   return(stats)
 }
 
 #Function to save results
-save_boots_excel <- function(boot_df, label_in) {
-  # Create workbook and styled sheet
+#boot_df includes the primary data rows as iteration 0.
+#n_blocks is the number of encounter blocks (not clones) in the analysis.
+save_boots_excel <- function(boot_df, label_in, n_blocks) {
   wb <- createWorkbook()
-  n_col <- 15
   
   #Divide into the four options and run through it for them all
-  sub_boot_df <- filter(boot_df, type == "simple" & trim=="original")
-  sub_name <- "Simple_Original"
-  addWorksheet(wb, sub_name)
-  writeData(wb, sub_name, create_boot_summary_table(sub_boot_df),
-            startRow = 1, startCol = 1)
-  setColWidths(wb, sub_name, cols = 1:n_col, widths = "auto")
-  
-  sub_boot_df <- filter(boot_df, type == "simple" & trim=="trimmed")
-  sub_name <- "Simple_Trimmed"
-  addWorksheet(wb, sub_name)
-  writeData(wb, sub_name, create_boot_summary_table(sub_boot_df),
-            startRow = 1, startCol = 1)
-  setColWidths(wb, sub_name, cols = 1:n_col, widths = "auto")
-  
-  sub_boot_df <- filter(boot_df, type == "MV" & trim=="original")
-  sub_name <- "MV_Original"
-  addWorksheet(wb, sub_name)
-  writeData(wb, sub_name, create_boot_summary_table(sub_boot_df),
-            startRow = 1, startCol = 1)
-  setColWidths(wb, sub_name, cols = 1:n_col, widths = "auto")
-  
-  sub_boot_df <- filter(boot_df, type == "MV" & trim=="trimmed")
-  sub_name <- "MV_Trimmed"
-  addWorksheet(wb, sub_name)
-  writeData(wb, sub_name, create_boot_summary_table(sub_boot_df),
-            startRow = 1, startCol = 1)
-  setColWidths(wb, sub_name, cols = 1:n_col, widths = "auto")
+  sheet_names <- c(simple = "Simple", MV = "MV", original = "Original", trimmed = "Trimmed")
+  for (type_reg in c("simple", "MV")) {
+    for (trim_text in c("original", "trimmed")) {
+      sub_boot_df <- filter(boot_df, type == type_reg & trim == trim_text)
+      sub_name <- paste(sheet_names[[type_reg]], sheet_names[[trim_text]], sep = "_")
+      sub_table <- create_boot_summary_table(sub_boot_df, n_blocks)
+      addWorksheet(wb, sub_name)
+      writeData(wb, sub_name, sub_table, startRow = 1, startCol = 1)
+      setColWidths(wb, sub_name, cols = seq_len(ncol(sub_table)), widths = "auto")
+    }
+  }
   
   output_path <- file.path(output_folder, "final",
                            make_filename("bootstrap_summary", label_in, ext = 'xlsx'))
@@ -1501,29 +1222,33 @@ save_boots_excel <- function(boot_df, label_in) {
 # =============================================================================
 # 11.  BOOTSTRAPPED SURVIVAL CURVE
 # =============================================================================
-plot_marginal_curves <- function(prime_curve, boot_curve, time_grid_in,
-                                 title_in = "", file_name = "fg_curve_unspecified")
+#Point estimate and bootstrap distribution of one curve at each time point,
+#one row per time x clone. This is what gets plotted and saved for pooling.
+summarize_curve <- function(prime_curve, boot_curve, time_grid_in) {
+  bind_rows(lapply(c("E", "N"), function(cl) {
+    b <- matrix(boot_curve[, , cl], nrow = dim(boot_curve)[1]) #resample x time
+    tibble(
+      time           = time_grid_in,
+      clone          = cl,
+      point_estimate = prime_curve[[paste0("pred_", cl)]],
+      boot_mean      = colMeans(b, na.rm = TRUE),
+      boot_median    = apply(b, 2, median, na.rm = TRUE),
+      boot_sd        = apply(b, 2, sd, na.rm = TRUE),
+      boot_p2_5      = apply(b, 2, quantile, probs = 0.025, na.rm = TRUE),
+      boot_p97_5     = apply(b, 2, quantile, probs = 0.975, na.rm = TRUE),
+      n_boot         = colSums(!is.na(b))
+    )
+  }))
+}
+
+#Point estimate with the bootstrapped 2.5 - 97.5 percentile band.
+plot_marginal_curves <- function(curve_df, title_in = "", file_name = "fg_curve_unspecified")
 {
-  # ---- Percentile CIs at each time point ----
-  ci_E <- apply(boot_curve[,,"E"], 2, quantile, probs = c(0.025, 0.975), na.rm = TRUE)
-  ci_N <- apply(boot_curve[,,"N"], 2, quantile, probs = c(0.025, 0.975), na.rm = TRUE)
+  plot_df <- curve_df %>% mutate(clone = paste("Clone", clone))
   
-  plot_df <- tibble(
-    time      = time_grid_in,
-    pred_E    = prime_curve$pred_E,
-    pred_E_lo = ci_E[1, ],
-    pred_E_hi = ci_E[2, ],
-    pred_N    = prime_curve$pred_N,
-    pred_N_lo = ci_N[1, ],
-    pred_N_hi = ci_N[2, ]
-  )
-  
-  # ---- Plot ----
-  p_mortality_curve <- ggplot(plot_df, aes(x = time)) +
-    geom_ribbon(aes(ymin = pred_E_lo, ymax = pred_E_hi, fill = "Clone E"), alpha = 0.2) +
-    geom_ribbon(aes(ymin = pred_N_lo, ymax = pred_N_hi, fill = "Clone N"), alpha = 0.2) +
-    geom_line(aes(y = pred_E, color = "Clone E"), linewidth = 1) +
-    geom_line(aes(y = pred_N, color = "Clone N"), linewidth = 1) +
+  p_mortality_curve <- ggplot(plot_df, aes(x = time, color = clone, fill = clone)) +
+    geom_ribbon(aes(ymin = boot_p2_5, ymax = boot_p97_5), alpha = 0.2, colour = NA) +
+    geom_line(aes(y = point_estimate), linewidth = 1) +
     scale_y_continuous(labels = scales::percent) +
     labs(x = "Days since IMV", y = "Predicted Cumulative Incidence",
          color = "Clone", fill = "Clone",
@@ -1538,7 +1263,7 @@ plot_marginal_curves <- function(prime_curve, boot_curve, time_grid_in,
 # Run full pipeline on a data set (or subset)
 # =============================================================================
 
-run_pipeline <- function(pipe_in_df,label_in) {
+run_pipeline <- function(pipe_in_df, label_in) {
   
   #Create and analyze weights for primary data
   print(paste0(label_in,": Creating Weights"))
@@ -1549,270 +1274,99 @@ run_pipeline <- function(pipe_in_df,label_in) {
                                                   ext="parquet"))
   write_parquet(prime_df, cloned_weighted_path)
   
-  #Note weights_E and weights_N get save globaly by the function above
+  #Note weights_E and weights_N get saved globally by the function above
   print(paste0(label_in,": Analyzing Weights"))
   analyze_ipcw(prime_df, weights_E, weights_N, label_in)
   
-  #Plot weighted mortality AJ curves (no regression)
-  curve_prime_aj_dc_original <- get_aj_curve(prime_df$clone,
-                                             prime_df$dc_fg_time,
-                                             prime_df$dc_fg_cause,
-                                             prime_df$IPCW,
-                                             time_grid_dc)
-  curve_prime_aj_dc_trimmed <- get_aj_curve(prime_df$clone,
-                                            prime_df$dc_fg_time,
-                                            prime_df$dc_fg_cause,
-                                            prime_df$IPCW_trim,
-                                            time_grid_dc)
-  curve_prime_aj_icu_original <- get_aj_curve(prime_df$clone,
-                                              prime_df$icu_fg_time,
-                                              prime_df$icu_fg_cause,
-                                              prime_df$IPCW,
-                                              time_grid_icu)
-  curve_prime_aj_icu_trimmed <- get_aj_curve(prime_df$clone,
-                                             prime_df$icu_fg_time,
-                                             prime_df$icu_fg_cause,
-                                             prime_df$IPCW_trim,
-                                             time_grid_icu)
-  
-  #Run the four outcomes types on the primary data.
-  #For each outcome save the regression results and the curves (MV only)
-  
-  #-------original / simple
+  #Run the four outcome types on the primary data: (simple|MV) x (original|trimmed).
+  #Save the regression results for each, and the curves from the MV fits.
   print(paste0(label_in,": Primary Data Outcome Models"))
-  outcome_now <- model_outcomes(prime_df, 0, type_reg = "simple",
-                                trimmed_weights = FALSE)
-  sumarize_regressions(outcome_now,
-                       make_filename("regression_results",label_in,
-                                     trim_status="original",
-                                     model_type = "simple",
-                                     ext="xlsx"))
-  
-  #-------original / MV
-  outcome_now <- model_outcomes(prime_df, 0, type_reg = "MV",
-                                trimmed_weights = FALSE)
-  sumarize_regressions(outcome_now,
-                       make_filename("regression_results",label_in,
-                                     trim_status="original",
-                                     model_type = "MV",
-                                     ext="xlsx"))
-  curve_prime_dc_surv_original <- get_marginal_curve(fit_dead_fg_surv, prime_df, time_grid_dc)
-  curve_prime_dc_icuint_original <- get_marginal_curve(fit_dead_fg_icuint, prime_df, time_grid_dc)
-  curve_prime_dc_timereg_original <- get_marginal_curve(fit_dead_fg_timereg, prime_df,
-                                                        time_grid_dc, use_timereg=TRUE)
-  curve_prime_icu_surv_original <- get_marginal_curve(fit_icu_fg_surv, prime_df, time_grid_icu)
-  curve_prime_icu_icuint_original <- get_marginal_curve(fit_icu_fg_icuint, prime_df, time_grid_icu)
-  curve_prime_icu_timereg_original <- get_marginal_curve(fit_icu_fg_timereg, prime_df,
-                                                         time_grid_icu, use_timereg=TRUE)
-  
-  #-------trimmed / simple
-  outcome_now <- model_outcomes(prime_df, 0, type_reg = "simple",
-                                trimmed_weights = TRUE)
-  sumarize_regressions(outcome_now,
-                       make_filename("regression_results",label_in,
-                                     trim_status="trimmed",
-                                     model_type = "simple",
-                                     ext="xlsx"))
-  
-  #-------trimmed / MV
-  outcome_now <- model_outcomes(prime_df, 0, type_reg = "MV",
-                                trimmed_weights = TRUE)
-  sumarize_regressions(outcome_now,
-                       make_filename("regression_results",label_in,
-                                     trim_status="trimmed",
-                                     model_type = "MV",
-                                     ext="xlsx"))
-  curve_prime_dc_surv_trimmed <- get_marginal_curve(fit_dead_fg_surv, prime_df,
-                                                    time_grid_dc, trimmed_weights = TRUE)
-  curve_prime_dc_icuint_trimmed <- get_marginal_curve(fit_dead_fg_icuint, prime_df,
-                                                      time_grid_dc, trimmed_weights = TRUE)
-  curve_prime_dc_timereg_trimmed <- get_marginal_curve(fit_dead_fg_timereg, prime_df,
-                                                       time_grid_dc, trimmed_weights = TRUE, use_timereg=TRUE)
-  curve_prime_icu_surv_trimmed <- get_marginal_curve(fit_icu_fg_surv, prime_df,
-                                                     time_grid_icu, trimmed_weights = TRUE)
-  curve_prime_icu_icuint_trimmed <- get_marginal_curve(fit_icu_fg_icuint, prime_df,
-                                                       time_grid_icu, trimmed_weights = TRUE)
-  curve_prime_icu_timereg_trimmed <- get_marginal_curve(fit_icu_fg_timereg, prime_df,
-                                                        time_grid_icu, trimmed_weights = TRUE, use_timereg=TRUE)
+  prime_rows   <- data.frame() #Point estimates, kept as iteration 0
+  prime_curves <- list()
+  for (trim in c(FALSE, TRUE)) {
+    trim_text <- if (trim) "trimmed" else "original"
+    for (type_reg in c("simple", "MV")) {
+      outcome_now <- model_outcomes(prime_df, 0, type_reg = type_reg,
+                                    trimmed_weights = trim)
+      prime_rows  <- bind_rows(prime_rows, outcome_now)
+      sumarize_regressions(outcome_now,
+                           make_filename("regression_results", label_in,
+                                         trim_status = trim_text,
+                                         model_type = type_reg,
+                                         ext = "xlsx"))
+    }
+    prime_curves <- c(prime_curves, compute_curves(prime_df, trim))
+  }
   
   #Run the bootstrapping and save results
   print(paste0(label_in,": Running Bootstrapping for ",resample_N," re-samples."))
   boots_results <- bootstrap_all(pipe_in_df)
   
   print(paste0(label_in,": Bootstrap failures = ",boots_results$regression_failure_count))
-  save_boots_excel(boots_results$outcome_df, label_in)
+  n_blocks <- length(unique(prime_df$encounter_block)) #Encounter blocks, not clones
+  save_boots_excel(bind_rows(prime_rows, boots_results$outcome_df), label_in, n_blocks)
   
-  #Create FG predicted survival curves
-  print(paste0(label_in,": Plotting FG Curves"))
-  plot_marginal_curves(curve_prime_dc_surv_original,
-                       boots_results$curve_dc_surv_original,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (original weights)",
-                       file_name = make_filename("mortality_curve_surv",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_dc_icuint_original,
-                       boots_results$curve_dc_icuint_original,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (original weights, ICU interaction)",
-                       file_name = make_filename("mortality_curve_icuint",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_dc_timereg_original,
-                       boots_results$curve_dc_timereg_original,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (original weights, non-parametric effect)",
-                       file_name = make_filename("mortality_curve_timereg",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_dc_surv_trimmed,
-                       boots_results$curve_dc_surv_trimmed,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (trimmed weights)",
-                       file_name = make_filename("mortality_curve_surv",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_dc_icuint_trimmed,
-                       boots_results$curve_dc_icuint_trimmed,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (trimmed weights, ICU interaction)",
-                       file_name = make_filename("mortality_curve_icuint",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_dc_timereg_trimmed,
-                       boots_results$curve_dc_timereg_trimmed,
-                       time_grid_dc,
-                       title_in = "Predicted Hospital Mortality CIF (trimmed weights, non-parametric affect)",
-                       file_name = make_filename("mortality_curve_timereg",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_surv_original,
-                       boots_results$curve_icu_surv_original,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (original weights)",
-                       file_name = make_filename("icu_curve_surv",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_icuint_original,
-                       boots_results$curve_icu_icuint_original,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (original weights, ICU interaction)",
-                       file_name = make_filename("icu_curve_icuint",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_timereg_original,
-                       boots_results$curve_icu_timereg_original,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (original weights, non-parametric effect)",
-                       file_name = make_filename("icu_curve_timereg",label_in,
-                                                 trim_status="original",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_surv_trimmed,
-                       boots_results$curve_icu_surv_trimmed,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (trimmed weights)",
-                       file_name = make_filename("icu_curve_surv",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_icuint_trimmed,
-                       boots_results$curve_icu_icuint_trimmed,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (trimmed weights, ICU interaction)",
-                       file_name = make_filename("icu_curve_icuint",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_icu_timereg_trimmed,
-                       boots_results$curve_icu_timereg_trimmed,
-                       time_grid_icu,
-                       title_in = "Predicted ICU LOS CIF (trimmed weights, non-parametric effect)",
-                       file_name = make_filename("icu_curve_timereg",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "MV",
-                                                 ext="png"))
-  
-  #Create AJ weighted survival curves
-  print(paste0(label_in,": Plotting AJ Curves"))
-  plot_marginal_curves(curve_prime_aj_dc_original,
-                       boots_results$curve_aj_dc_original,
-                       time_grid_dc,
-                       title_in = "Weighted Hospital Mortality CIF (original)",
-                       file_name = make_filename("mortality_curve",label_in,
-                                                 trim_status="original",
-                                                 model_type = "AJ",
-                                                 ext="png"))
-  plot_marginal_curves(curve_prime_aj_dc_trimmed,
-                       boots_results$curve_aj_dc_trimmed,
-                       time_grid_dc,
-                       title_in = "Weighted Hospital Mortality CIF (trimmed)",
-                       file_name = make_filename("mortality_curve",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "AJ",
-                                                 ext="png"))
-  
-  plot_marginal_curves(curve_prime_aj_icu_original,
-                       boots_results$curve_aj_icu_original,
-                       time_grid_icu,
-                       title_in = "Weighted ICU LOS CIF (original)",
-                       file_name = make_filename("icu_curve",label_in,
-                                                 trim_status="original",
-                                                 model_type = "AJ",
-                                                 ext="png"))
-  plot_marginal_curves(curve_prime_aj_icu_trimmed,
-                       boots_results$curve_aj_icu_trimmed,
-                       time_grid_icu,
-                       title_in = "Weighted ICU LOS CIF (trimmed)",
-                       file_name = make_filename("icu_curve",label_in,
-                                                 trim_status="trimmed",
-                                                 model_type = "AJ",
-                                                 ext="png"))
+  #Plot every curve (FG predicted and AJ weighted) with its bootstrapped CI,
+  #and save the plotted numbers (point estimate + bootstrap summary per time
+  #point) in one CSV so the curves can be pooled across sites.
+  print(paste0(label_in,": Plotting FG and AJ Curves"))
+  curve_data <- list()
+  for (trim_text in c("original", "trimmed")) {
+    for (nm in names(curve_specs)) {
+      spec <- curve_specs[[nm]]
+      key  <- paste0("curve_", nm, "_", trim_text)
+      curve_df <- summarize_curve(prime_curves[[key]], boots_results[[key]], curve_grid(spec))
+      plot_marginal_curves(curve_df,
+                           title_in = sprintf(spec$title, trim_text),
+                           file_name = make_filename(spec$file, label_in,
+                                                     trim_status = trim_text,
+                                                     model_type = spec$model_type,
+                                                     ext = "png"))
+      curve_data[[key]] <- curve_df %>%
+        mutate(site = site_name, label = label_in, curve = nm, weights = trim_text,
+               model_type = spec$model_type, n_encounter_blocks = n_blocks,
+               .before = 1)
+    }
+  }
+  write.csv(bind_rows(curve_data),
+            file.path(output_folder, "final",
+                      make_filename("curve_data", label_in, ext = "csv")),
+            row.names = FALSE)
   
   print(paste0(label_in,": DONE"))
 }
 
-run_pipeline(bin_df,"ALL")
-
 # =============================================================================
-# 13.  SENSITIVITY ANALYSES
+# 13.  PRIMARY AND SENSITIVITY ANALYSES
 # Each uses its own label so the primary ("ALL") output files are not overwritten.
+# Complete cases only, using the flags from 4_table_one.R.
 # =============================================================================
+
+print_kept <- function(df_in, text) {
+  print(paste0(text, ": kept ", length(unique(df_in$encounter_block)), " of ",
+               length(unique(bin_df$encounter_block)), " encounter blocks."))
+}
+
+bin_cc <- bin_df %>% filter(complete_case)
+print_kept(bin_cc, "Complete cases")
+run_pipeline(bin_cc, "ALL")
 
 if (run_sensitivity) {
   #---- Worst values as the time-varying covariates
-  #The weighting models and complete-case filter read tv_vars / all_covars
-  #globally, so swap them for this run and restore them afterwards.
+  #The weighting models read tv_vars / all_covars globally, so swap them for
+  #this run and restore them afterwards.
+  bin_worst <- bin_df %>% filter(complete_case_worst)
+  print_kept(bin_worst, "Complete cases (worst values)")
   tv_vars_primary <- tv_vars
   tv_vars    <- tv_vars_worst
   all_covars <- c(base_vars, tv_vars)
-  run_pipeline(bin_df, "worst_values")
+  run_pipeline(bin_worst, "worst_values")
   tv_vars    <- tv_vars_primary
   all_covars <- c(base_vars, tv_vars)
   
   #---- First admission per patient only
-  bin_first <- bin_df %>% filter(admission_index == 1)
-  print(paste("First admission only: kept", length(unique(bin_first$encounter_block)),
-              "of", length(unique(bin_df$encounter_block)), "encounter blocks."))
+  bin_first <- bin_cc %>% filter(admission_index == 1)
+  print_kept(bin_first, "Complete cases, first admission only")
   run_pipeline(bin_first, "first_admission")
 }
 
