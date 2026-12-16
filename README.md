@@ -54,6 +54,25 @@ Run it with `bash` (not `source`): the script uses `set -euo pipefail`, so if yo
 `source` it, any failing step will exit your interactive shell/terminal.
 These scripts install the required Python and R dependencies.
 
+#### Bootstrap cores
+The bootstrap in step 5 picks the number of cores itself, in this order:
+
+1. `CCW_CORES`, if set, e.g. `CCW_CORES=8 bash run_just_r.sh`. Use it to
+   leave cores free on a shared server.
+2. The cores Slurm gives the job (`SLURM_CPUS_PER_TASK`). Request them in
+   your sbatch script, for example:
+   ```
+   #SBATCH --cpus-per-task=16
+   #SBATCH --mem=32G
+   ```
+3. Otherwise, all cores of the machine minus one.
+
+The step 5 log shows the number used. Memory grows with the number of cores,
+since each core runs its own copy of R: if the run runs out of memory, lower
+`CCW_CORES` or raise `--mem`. Check a finished Slurm job with `seff <jobid>`.
+Running on several cores uses forked processes, which are not available on
+Windows, so there it always uses 1 core.
+
 ### Pipeline steps
 
 | Step | Script | Language | Description |
@@ -61,16 +80,38 @@ These scripts install the required Python and R dependencies.
 | 1 | `1_cohort.py` | Python | File organization, Cohort identification, STROBE diagram |
 | 2 | `2_data_gathering.py` | Python | Gathers and aggregates data from multiple CLIF tables, creates "time_bin" and "hourly" data sets. |
 | 3 | `3_calculations.py` | Python | Mobilization analysis, outcomes definitions |
-| 4 | `4_table_one.R` | R | Table 1, Graphs, setup for CCW |
-| 5 | `5_ccw_survival.R` | R | Clone censor weight, outcomes models, bootstrapping |
+| 4 | `4_table_one.R` | R | Table 1, Graphs, data cleaning and complete-case flags for CCW, missingness tables |
+| 5 | `5_ccw_survival.R` | R | Clone censor weight, outcomes models, bootstrapping (multi-core) |
+
+`code/ccw_variables.R` holds the covariate and outcome lists used by steps 4 and 5.
 
 ## Output
 
 Return the output saved to `output/final` and `output/logs`.
 
+### Files for pooling across sites
+
+`output/final/pooling/` holds only aggregated numbers (no patient-level data)
+in long format, with a `site` column in every file, so the files from all
+sites can be stacked into one table. `<label>` is `ALL`, `worst_values` or
+`first_admission`.
+
+| File | Contents |
+|------|----------|
+| `table1.csv`, `table1_complete_cases.csv`, `table_complete_vs_incomplete.csv`, `table_time_bins.csv` | n, count, mean, SD and missing per stratum (step 4) |
+| `<label>_estimates.csv` | Every estimate (predicted values, differences, RRs, sHRs) by model type and weights: point estimate, bootstrap mean / median / SD / 2.5 and 97.5 percentiles. Ratios also have `log_point_estimate` and `boot_sd_log` for meta-analysis on the log scale. |
+| `<label>_bootstrap_replicates.parquet` | Every bootstrap replicate (iteration 0 = point estimate), so other statistics can be computed later without rerunning the site |
+| `<label>_curve_data.csv` | CIF curves: point estimate and bootstrap summary per time point and clone |
+| `<label>_event_counts.csv` | Per clone, unweighted and weighted: number of clones, deaths, discharges, censored, person-days, discharge destinations |
+| `<label>_ipcw_weight_summary.csv` | Weight distribution and effective sample size |
+| `<label>_balance.csv` | Covariate SMDs before and after weighting |
+| `run_info.json` | Site, run date, git commit, bootstrap settings, covariates, N per analysis, R and package versions |
+
 ## Authors
 
 *Giulio C. Rottaro Castejon*
+
+*Qilei Sheng*
 
 *Jinping Liang*
 

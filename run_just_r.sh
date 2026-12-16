@@ -7,6 +7,7 @@
 #    5. R       05_ccw.R
 #
 #  Usage:  bash run_just_r.sh
+#     or:  sbatch [options] run_just_r.sh   (from the repo root)
 # ════════════════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -15,7 +16,17 @@ GREEN="\033[32m"; RED="\033[31m"; CYAN="\033[36m"; YELLOW="\033[33m"
 BOLD="\033[1m"; RESET="\033[0m"
 
 # ── paths ────────────────────────────────────────────────────────────────────
+# The folder this script is in. When it is submitted directly with sbatch,
+# Slurm runs a copy from its spool folder, so fall back to the folder the job
+# was submitted from (submit from the repo root).
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! -d "${PROJECT_ROOT}/code" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
+  PROJECT_ROOT="${SLURM_SUBMIT_DIR}"
+fi
+if [[ ! -d "${PROJECT_ROOT}/code" ]]; then
+  echo "No code/ folder in ${PROJECT_ROOT}. Submit the job from the repo root." >&2
+  exit 1
+fi
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 LOG_DIR="${PROJECT_ROOT}"
 LOG_FILE="${LOG_DIR}/pipeline_${TIMESTAMP}.log"
@@ -48,7 +59,10 @@ else
   fi
 
   log "========== STARTING STEP 5: CCW =========="
-  if Rscript code/5_ccw_survival.R; then
+  # The bootstrap runs on SLURM_CPUS_PER_TASK cores (set with sbatch --cpus-per-task).
+  # One math-library thread per R worker so the workers don't compete for cores.
+  log "Bootstrap cores: CCW_CORES=${CCW_CORES:-unset}, SLURM_CPUS_PER_TASK=${SLURM_CPUS_PER_TASK:-unset} (step 5 log shows the number used)"
+  if OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 Rscript code/5_ccw_survival.R; then
     log "Step 5: CCW_survival ran successfully"
   else
     log "${RED}Step 5: CCW FAILED${RESET}"
